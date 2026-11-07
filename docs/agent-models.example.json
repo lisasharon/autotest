@@ -1,0 +1,12 @@
+{
+  "models": [
+    {
+      "id": "team-openai",
+      "label": "团队兼容接口",
+      "provider": "OPENAI",
+      "model": "gpt-4o-mini",
+      "baseUrl": "https://api.example.com/v1",
+      "apiKeyEnv": "OPENAI_API_KEY"
+    }
+  ]
+}

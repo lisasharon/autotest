@@ -1,0 +1,1 @@
+ALTER TABLE "GameCheckTask" ADD COLUMN "startPath" TEXT NOT NULL DEFAULT '/';

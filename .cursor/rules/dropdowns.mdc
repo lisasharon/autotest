@@ -1,0 +1,6 @@
+---
+description: 下拉菜单必须出现在输入框下方
+alwaysApply: true
+---
+
+所有下拉菜单都从输入框下沿向下展开。使用 `src/components/ui.tsx` 的 `Select`，不要使用原生 `<select>` 或 `<datalist>`。菜单用 `top: 输入框底部` 定位，不要翻到输入框上方。

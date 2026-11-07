@@ -1,0 +1,1 @@
+ALTER TABLE "TestCase" ADD COLUMN "attention" TEXT NOT NULL DEFAULT '';

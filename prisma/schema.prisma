@@ -1,0 +1,945 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum PlatformRole {
+  PLATFORM_ADMIN
+  USER
+}
+
+enum ProjectRole {
+  PROJECT_ADMIN
+  MEMBER
+}
+
+enum CaseType {
+  API
+  MANUAL
+  UI
+}
+
+enum Priority {
+  P0
+  P1
+  P2
+  P3
+}
+
+enum CaseStatus {
+  DRAFT
+  ACTIVE
+  DEPRECATED
+}
+
+enum RequestStatus {
+  DRAFT
+  SUBMITTED
+  IN_TESTING
+  PASSED
+  FAILED
+  CANCELLED
+  RELEASED
+  REJECTED
+}
+
+enum RuleCategory {
+  API
+  UI
+  PERFORMANCE
+}
+
+enum RunStatus {
+  QUEUED
+  RUNNING
+  PASSED
+  FAILED
+  CANCELLED
+  TIMEOUT
+}
+
+enum ResultStatus {
+  QUEUED
+  RUNNING
+  PASSED
+  FAILED
+  SKIPPED
+  CANCELLED
+  TIMEOUT
+}
+
+enum RunSource {
+  REQUEST
+  AUTOMATION
+  UI
+}
+
+enum TargetKind {
+  LOCAL
+  SANDBOX
+  PRODUCTION
+}
+
+enum FindingClass {
+  OBSERVED_READ_CANDIDATE
+  OBSERVED_MUTATION
+  INFERRED
+  UNKNOWN
+  APPROVED_READ_ONLY
+}
+
+enum PerfKind {
+  SMOKE
+  BASELINE
+  LOAD
+}
+
+enum PerfPhase {
+  PLAN
+  QUEUED
+  RUNNING
+  PASSED
+  FAILED
+  CANCELLED
+  TIMEOUT
+}
+
+enum RequestKind {
+  REGULAR
+  GAME
+  MERCHANT
+}
+
+model User {
+  id           String       @id @default(cuid())
+  email        String       @unique
+  name         String
+  passwordHash String?
+  platformRole PlatformRole @default(USER)
+  disabled     Boolean      @default(false)
+  isSeed       Boolean      @default(false)
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+
+  memberships     ProjectMember[]
+  maintainedCases TestCase[]      @relation("CaseMaintainer")
+  ownedRequests   TestRequest[]   @relation("RequestOwner")
+  startedRuns       TestRun[]          @relation("RunStarter")
+  analysisSnapshots AnalysisSnapshot[]
+  auditLogs         AuditLog[]
+  discoveryTasks    DiscoveryTask[]    @relation("DiscoveryStarter")
+  readChecks        ReadCheckRun[]     @relation("ReadCheckStarter")
+  perfTasks         PerfTask[]         @relation("PerfStarter")
+  agentTasks        AgentTask[]
+  caseFeedbacks     AgentCaseFeedback[]
+  projectKnowledge  ProjectKnowledge[]
+  promptVersions    AgentPromptVersion[]
+  promptSuggestions AgentPromptSuggestion[]
+  loginGrants       LoginGrant[]
+  gameChecks        GameCheckTask[]        @relation("GameCheckStarter")
+  parserRules       GameParserRule[]
+  teachingRecords   GameTeachingRecord[]
+
+  @@index([platformRole])
+  @@index([disabled])
+}
+
+model Project {
+  id          String   @id @default(cuid())
+  key         String   @unique
+  name        String
+  description     String   @default("")
+  isSeed          Boolean  @default(false)
+  defaultHeaders  Json     @default("{}")
+  requiredHeaders Json     @default("[]")
+  createdAt       DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  members      ProjectMember[]
+  environments Environment[]
+  cases             TestCase[]
+  requests          TestRequest[]
+  runs              TestRun[]
+  analysisSnapshots AnalysisSnapshot[]
+  discoveryTasks    DiscoveryTask[]
+  readChecks        ReadCheckRun[]
+  perfTasks         PerfTask[]
+  headerProfiles    HeaderProfile[]
+  agentTasks        AgentTask[]
+  caseFeedbacks     AgentCaseFeedback[]
+  knowledge         ProjectKnowledge[]
+  promptSuggestions AgentPromptSuggestion[]
+  loginGrants       LoginGrant[]
+  gameChecks        GameCheckTask[]
+  parserRules       GameParserRule[]
+  teachingRecords   GameTeachingRecord[]
+
+  @@index([createdAt])
+}
+
+model HeaderProfile {
+  id        String   @id @default(cuid())
+  projectId String
+  name      String
+  headers   Json     @default("{}")
+  required  Json     @default("[]")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@unique([projectId, name])
+  @@index([projectId])
+}
+
+model ProjectMember {
+  id        String      @id @default(cuid())
+  projectId String
+  userId    String
+  role      ProjectRole
+  createdAt DateTime    @default(now())
+  updatedAt DateTime    @updatedAt
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([projectId, userId])
+  @@index([userId])
+  @@index([projectId, role])
+}
+
+model Environment {
+  id                String   @id @default(cuid())
+  projectId         String
+  name              String
+  baseUrl           String
+  description       String   @default("")
+  variables         Json     @default("{}")
+  variablesEnc      String?  @db.Text
+  headers           Json     @default("{}")
+  automationEnabled Boolean  @default(false)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  project        Project         @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  runs           TestRun[]
+  discoveryTasks DiscoveryTask[]
+  readChecks     ReadCheckRun[]
+  perfTasks      PerfTask[]
+  agentTasks     AgentTask[]
+  loginGrants    LoginGrant[]
+  gameChecks     GameCheckTask[]
+  parserRules    GameParserRule[]
+  teachingRecords GameTeachingRecord[]
+
+  @@unique([projectId, name])
+  @@index([projectId])
+}
+
+model TestCase {
+  id             String     @id @default(cuid())
+  projectId      String
+  code           String
+  title          String
+  module         String     @default("")
+  type           CaseType   @default(API)
+  priority       Priority   @default(P2)
+  precondition   String     @default("") @db.Text
+  steps          String     @default("") @db.Text
+  expectedResult String     @default("") @db.Text
+  attention      String     @default("") @db.Text
+  originKey      String?
+  trace          Json?
+  maintainerId   String?
+  status         CaseStatus @default(DRAFT)
+  version        Int        @default(1)
+  apiSpec        Json?
+  uiSpec         Json?
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
+
+  project      Project           @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  maintainer   User?             @relation("CaseMaintainer", fields: [maintainerId], references: [id], onDelete: SetNull)
+  requestLinks TestRequestCase[]
+
+  @@unique([projectId, code])
+  @@unique([projectId, originKey])
+  @@index([projectId, status])
+  @@index([projectId, module])
+  @@index([projectId, updatedAt])
+  @@index([maintainerId])
+}
+
+model TestRequest {
+  id          String        @id @default(cuid())
+  projectId   String
+  code        String
+  title       String
+  version     String
+  changeNotes String        @default("") @db.Text
+  ownerId     String
+  kind        RequestKind   @default(REGULAR)
+  status      RequestStatus @default(DRAFT)
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+
+  project Project           @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  owner   User              @relation("RequestOwner", fields: [ownerId], references: [id], onDelete: Restrict)
+  cases   TestRequestCase[]
+  runs    TestRun[]
+
+  @@unique([projectId, code])
+  @@index([projectId, status])
+  @@index([projectId, kind])
+  @@index([projectId, updatedAt])
+  @@index([ownerId])
+}
+
+model TestRequestCase {
+  id            String   @id @default(cuid())
+  testRequestId String
+  testCaseId    String
+  sortOrder     Int      @default(0)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  testRequest TestRequest @relation(fields: [testRequestId], references: [id], onDelete: Cascade)
+  testCase    TestCase    @relation(fields: [testCaseId], references: [id], onDelete: Restrict)
+
+  @@unique([testRequestId, testCaseId])
+  @@index([testCaseId])
+}
+
+model TestRun {
+  id              String    @id @default(cuid())
+  projectId       String
+  testRequestId   String?
+  environmentId   String
+  startedById     String
+  source          RunSource @default(REQUEST)
+  title           String    @default("")
+  jiraKey         String    @default("")
+  jiraUrl         String    @default("")
+  jiraNote        String    @default("")
+  status          RunStatus @default(QUEUED)
+  startedAt       DateTime?
+  finishedAt      DateTime?
+  caseSnapshot    Json
+  timeoutMs       Int       @default(300000)
+  cancelRequested Boolean   @default(false)
+  errorMessage    String?   @db.Text
+  sourceRunId     String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  project     Project      @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  testRequest TestRequest? @relation(fields: [testRequestId], references: [id], onDelete: Cascade)
+  environment Environment  @relation(fields: [environmentId], references: [id], onDelete: Restrict)
+  startedBy   User         @relation("RunStarter", fields: [startedById], references: [id], onDelete: Restrict)
+  sourceRun   TestRun?     @relation("TestRunRerun", fields: [sourceRunId], references: [id], onDelete: SetNull)
+  reruns      TestRun[]    @relation("TestRunRerun")
+  results     CaseResult[]
+
+  @@index([projectId, status])
+  @@index([projectId, createdAt])
+  @@index([source, createdAt])
+  @@index([testRequestId, createdAt])
+  @@index([startedById])
+  @@index([environmentId])
+  @@index([sourceRunId])
+}
+
+model CaseResult {
+  id            String       @id @default(cuid())
+  testRunId     String
+  testCaseId    String
+  caseCode      String
+  title         String
+  caseType      CaseType
+  caseVersion   Int
+  status        ResultStatus @default(QUEUED)
+  durationMs    Int?
+  errorMessage  String?      @db.Text
+  outputSummary String?      @db.Text
+  log           String?      @db.Text
+  statusCode    Int?
+  assertions    Json?
+  responseMeta  Json?
+  attempt       Int          @default(0)
+  startedAt     DateTime?
+  finishedAt    DateTime?
+  createdAt     DateTime     @default(now())
+  updatedAt     DateTime     @updatedAt
+
+  testRun   TestRun    @relation(fields: [testRunId], references: [id], onDelete: Cascade)
+  artifacts Artifact[]
+
+  @@index([testRunId, status])
+  @@index([testCaseId])
+}
+
+model AnalysisSnapshot {
+  id          String   @id @default(cuid())
+  projectId   String
+  title       String
+  payload     Json
+  clientKey   String?
+  createdById String
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  project   Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  createdBy User    @relation(fields: [createdById], references: [id], onDelete: Restrict)
+
+  @@unique([projectId, clientKey])
+  @@index([projectId, createdAt])
+  @@index([createdById])
+}
+
+model Artifact {
+  id           String   @id @default(cuid())
+  caseResultId String
+  filename     String
+  contentType  String
+  sizeBytes    Int
+  storagePath  String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  caseResult CaseResult @relation(fields: [caseResultId], references: [id], onDelete: Cascade)
+
+  @@index([caseResultId])
+}
+
+model AllowedBaseUrl {
+  id              String     @id @default(cuid())
+  name            String
+  baseUrl         String     @unique
+  enabled         Boolean    @default(false)
+  kind            TargetKind @default(LOCAL)
+  contractRef     String     @default("")
+  maxConcurrency  Int        @default(1)
+  minIntervalMs   Int        @default(1000)
+  createdAt       DateTime   @default(now())
+  updatedAt       DateTime   @updatedAt
+
+  @@index([enabled])
+  @@index([kind])
+}
+
+model DiscoveryTask {
+  id             String    @id @default(cuid())
+  projectId      String
+  environmentId  String
+  startedById    String
+  status         RunStatus @default(QUEUED)
+  startPath      String    @default("/")
+  maxPages       Int
+  maxDepth       Int
+  maxDurationMs  Int
+  pagesVisited   Int       @default(0)
+  pagesSkipped   Int       @default(0)
+  requestCount   Int       @default(0)
+  summary        Json?
+  errorMessage   String?   @db.Text
+  cancelRequested Boolean  @default(false)
+  startedAt      DateTime?
+  finishedAt     DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  project     Project            @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  environment Environment        @relation(fields: [environmentId], references: [id], onDelete: Restrict)
+  startedBy   User               @relation("DiscoveryStarter", fields: [startedById], references: [id], onDelete: Restrict)
+  pages       DiscoveryPage[]
+  findings    DiscoveryFinding[]
+
+  @@index([projectId, createdAt])
+  @@index([environmentId])
+  @@index([startedById])
+}
+
+model DiscoveryPage {
+  id        String   @id @default(cuid())
+  taskId    String
+  path      String
+  depth     Int      @default(0)
+  visited   Boolean  @default(false)
+  reason    String   @default("")
+  createdAt DateTime @default(now())
+
+  task DiscoveryTask @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@index([taskId])
+}
+
+model DiscoveryFinding {
+  id                  String        @id @default(cuid())
+  taskId              String
+  method              String
+  path                String
+  queryNames          Json
+  sourcePage          String        @default("")
+  requestType         String        @default("")
+  contentType         String        @default("")
+  statusCode          Int?
+  responseContentType String        @default("")
+  durationMs          Int?
+  schemaSummary       Json?
+  classification      FindingClass
+  hostNote            String        @default("")
+  firstSeenAt         DateTime      @default(now())
+  lastSeenAt          DateTime      @default(now())
+  createdAt           DateTime      @default(now())
+  updatedAt           DateTime      @updatedAt
+
+  task DiscoveryTask @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@unique([taskId, method, path, classification])
+  @@index([taskId, classification])
+}
+
+model ReadCheckRun {
+  id            String    @id @default(cuid())
+  projectId     String
+  environmentId String
+  startedById   String
+  status        RunStatus @default(QUEUED)
+  results       Json?
+  errorMessage  String?   @db.Text
+  cancelRequested Boolean @default(false)
+  startedAt     DateTime?
+  finishedAt    DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  project     Project     @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  environment Environment @relation(fields: [environmentId], references: [id], onDelete: Restrict)
+  startedBy   User        @relation("ReadCheckStarter", fields: [startedById], references: [id], onDelete: Restrict)
+
+  @@index([projectId, createdAt])
+  @@index([environmentId])
+}
+
+model PerfTask {
+  id            String    @id @default(cuid())
+  projectId     String
+  environmentId String
+  startedById   String
+  kind          PerfKind
+  phase         PerfPhase @default(PLAN)
+  targetPath    String
+  plan          Json
+  summary       Json?
+  scriptVersion String    @default("k6-mvp-1")
+  stopReason    String    @default("")
+  errorMessage  String?   @db.Text
+  cancelRequested Boolean @default(false)
+  startedAt     DateTime?
+  finishedAt    DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  project     Project     @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  environment Environment @relation(fields: [environmentId], references: [id], onDelete: Restrict)
+  startedBy   User        @relation("PerfStarter", fields: [startedById], references: [id], onDelete: Restrict)
+
+  @@index([projectId, createdAt])
+  @@index([environmentId, phase])
+  @@index([startedById])
+}
+
+model CoverageRule {
+  id        String       @id
+  category  RuleCategory
+  sortOrder Int
+  ruleKey   String       @unique
+  name      String
+  meaning   String       @db.Text
+  scenario  String       @default("") @db.Text
+  createdAt DateTime     @default(now())
+  updatedAt DateTime     @updatedAt
+
+  @@index([category, sortOrder])
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  userId    String?
+  action    String
+  resource  String
+  detail    String   @default("")
+  ip        String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([userId, createdAt])
+  @@index([action, createdAt])
+  @@index([createdAt])
+}
+
+enum AgentProvider {
+  RULES
+  OPENAI
+  ANTHROPIC
+  OLLAMA
+  CURSOR
+}
+
+enum AgentTaskStatus {
+  DRAFTING
+  AWAITING_CONFIRM
+  DONE
+  FAILED
+}
+
+enum AgentFeedbackDecision {
+  ACCEPTED
+  REVISED
+  REJECTED
+}
+
+enum KnowledgeKind {
+  TERM
+  RULE
+  CONVENTION
+  BOUNDARY
+  CASE_STYLE
+  ENVIRONMENT
+  LIMIT
+}
+
+enum KnowledgeStatus {
+  ACTIVE
+  SUGGESTED
+}
+
+enum PromptVersionStatus {
+  PUBLISHED
+  RETIRED
+}
+
+enum PromptSuggestionStatus {
+  PENDING
+  APPLIED
+  DISMISSED
+}
+
+model AgentTask {
+  id            String          @id @default(cuid())
+  projectId     String
+  environmentId String?
+  createdById   String
+  title         String
+  prompt        String          @db.Text
+  provider      AgentProvider
+  modelName     String
+  modelLabel    String
+  baseUrl       String          @default("")
+  tools         Json            @default("[]")
+  status        AgentTaskStatus @default(DRAFTING)
+  summary       String          @default("") @db.Text
+  questions     Json            @default("[]")
+  draft         Json?
+  savedCaseIds  Json            @default("[]")
+  promptVersion Int             @default(1)
+  errorMessage  String?         @db.Text
+  createdAt     DateTime        @default(now())
+  updatedAt     DateTime        @updatedAt
+
+  project     Project      @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  environment Environment? @relation(fields: [environmentId], references: [id], onDelete: SetNull)
+  createdBy   User         @relation(fields: [createdById], references: [id], onDelete: Restrict)
+  events      AgentEvent[]
+  feedbacks   AgentCaseFeedback[]
+
+  @@index([projectId, createdAt])
+  @@index([createdById])
+  @@index([status])
+}
+
+model AgentEvent {
+  id         String   @id @default(cuid())
+  taskId     String
+  kind       String
+  name       String
+  summary    String   @db.Text
+  status     String
+  durationMs Int?
+  createdAt  DateTime @default(now())
+
+  task AgentTask @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@index([taskId, createdAt])
+}
+
+model AgentCaseFeedback {
+  id            String                @id @default(cuid())
+  projectId     String
+  taskId        String
+  caseIndex     Int
+  caseTitle     String
+  decision      AgentFeedbackDecision
+  reason        String                @default("") @db.Text
+  revision      String                @default("") @db.Text
+  provider      AgentProvider
+  modelName     String
+  modelLabel    String
+  promptVersion Int
+  userId        String
+  createdAt     DateTime              @default(now())
+  updatedAt     DateTime              @updatedAt
+
+  project Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  task    AgentTask @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  user    User      @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@unique([taskId, caseIndex])
+  @@index([projectId, createdAt])
+  @@index([userId])
+}
+
+model ProjectKnowledge {
+  id          String          @id @default(cuid())
+  projectId   String
+  kind        KnowledgeKind
+  title       String
+  body        String          @db.Text
+  status      KnowledgeStatus @default(ACTIVE)
+  createdById String
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
+
+  project   Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  createdBy User    @relation(fields: [createdById], references: [id], onDelete: Restrict)
+
+  @@index([projectId, status, updatedAt])
+  @@index([createdById])
+}
+
+model AgentPromptVersion {
+  id          String              @id @default(cuid())
+  version     Int                 @unique
+  body        String              @db.Text
+  note        String              @default("")
+  status      PromptVersionStatus
+  createdById String?
+  publishedAt DateTime?
+  createdAt   DateTime            @default(now())
+  updatedAt   DateTime            @updatedAt
+
+  createdBy User? @relation(fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@index([status])
+}
+
+model AgentPromptSuggestion {
+  id          String                 @id @default(cuid())
+  projectId   String?
+  baseVersion Int
+  body        String                 @db.Text
+  note        String                 @default("") @db.Text
+  status      PromptSuggestionStatus @default(PENDING)
+  createdById String
+  createdAt   DateTime               @default(now())
+  updatedAt   DateTime               @updatedAt
+
+  project   Project? @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  createdBy User     @relation(fields: [createdById], references: [id], onDelete: Restrict)
+
+  @@index([status, createdAt])
+  @@index([createdById])
+}
+
+enum LoginGrantStatus {
+  PENDING
+  AUTHORIZED
+  REVOKED
+  EXPIRED
+}
+
+enum GameCatalogStatus {
+  OPEN
+  MAINTENANCE
+  CLOSED
+  UNKNOWN
+}
+
+enum GameCheckItemStatus {
+  PASSED
+  FAILED
+  SKIPPED
+  NEEDS_HUMAN
+}
+
+enum GameTaskStatus {
+  QUEUED
+  RUNNING
+  PASSED
+  FAILED
+  CANCELLED
+  TIMEOUT
+  NEEDS_HUMAN
+}
+
+enum GameCheckStop {
+  NONE
+  AUTH
+  CHALLENGE
+  CROSS_ORIGIN
+  CANCEL
+}
+
+model LoginGrant {
+  id            String           @id @default(cuid())
+  projectId     String
+  environmentId String
+  userId        String
+  status        LoginGrantStatus @default(PENDING)
+  origin        String
+  storageEnc    String?          @db.Text
+  preview       Json?
+  expiresAt     DateTime?
+  authorizedAt  DateTime?
+  revokedAt     DateTime?
+  createdAt     DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
+
+  project     Project         @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  environment Environment     @relation(fields: [environmentId], references: [id], onDelete: Cascade)
+  user        User            @relation(fields: [userId], references: [id], onDelete: Restrict)
+  tasks       GameCheckTask[]
+  teachings   GameTeachingRecord[]
+
+  @@index([projectId, environmentId, userId])
+  @@index([userId, status])
+}
+
+model GameCheckTask {
+  id              String         @id @default(cuid())
+  projectId       String
+  environmentId   String
+  startedById     String
+  grantId         String
+  startPath       String         @default("/")
+  maxGames        Int
+  resultKind      String         @default("")
+  ruleVersion     Int            @default(0)
+  status          GameTaskStatus @default(QUEUED)
+  executionMode   String         @default("MOCK")
+  catalog         Json?
+  stopKind        GameCheckStop  @default(NONE)
+  errorMessage    String?        @db.Text
+  cancelRequested Boolean        @default(false)
+  startedAt       DateTime?
+  finishedAt      DateTime?
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+
+  project     Project         @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  environment Environment     @relation(fields: [environmentId], references: [id], onDelete: Restrict)
+  startedBy   User            @relation("GameCheckStarter", fields: [startedById], references: [id], onDelete: Restrict)
+  grant       LoginGrant      @relation(fields: [grantId], references: [id], onDelete: Restrict)
+  items       GameCheckItem[]
+
+  @@index([projectId, createdAt])
+  @@index([environmentId])
+  @@index([startedById])
+  @@index([grantId])
+}
+
+model GameCheckItem {
+  id             String              @id @default(cuid())
+  taskId         String
+  name           String
+  gameKey        String              @default("")
+  vendor         String              @default("")
+  catalogStatus  GameCatalogStatus
+  statusText     String              @default("")
+  source         String              @default("页面目录")
+  checkStatus    GameCheckItemStatus
+  durationMs     Int?
+  summary        String              @default("") @db.Text
+  skipReason     String              @default("")
+  stopKind       GameCheckStop       @default(NONE)
+  screenshotPath String              @default("")
+  entryPath      String              @default("")
+  pageTitle      String              @default("")
+  evidence       String              @default("")
+  network        Json?
+  discoveredAt   DateTime            @default(now())
+  createdAt      DateTime            @default(now())
+  updatedAt      DateTime            @updatedAt
+
+  task GameCheckTask @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@index([taskId, createdAt])
+}
+
+model GameParserRule {
+  id            String   @id @default(cuid())
+  projectId     String
+  environmentId String
+  version       Int
+  status        String
+  cardSelector  String
+  errorText     String   @default("游戏打开失败")
+  readySelector String   @default("[data-game-ready='ok']")
+  note          String   @default("")
+  basis         String   @default("UNVERIFIED")
+  vendorScope   String   @default("")
+  gameType      String   @default("")
+  evidence      Json?
+  criteria      Json?
+  createdById   String
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  project     Project     @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  environment Environment @relation(fields: [environmentId], references: [id], onDelete: Cascade)
+  createdBy   User        @relation(fields: [createdById], references: [id], onDelete: Restrict)
+
+  @@unique([projectId, environmentId, version])
+  @@index([projectId, environmentId, status])
+  @@index([createdById])
+}
+
+model GameTeachingRecord {
+  id              String    @id @default(cuid())
+  projectId       String
+  environmentId   String
+  grantId         String?
+  userId          String
+  startedAt       DateTime
+  finishedAt      DateTime
+  outcome         String
+  reason          String    @default("") @db.Text
+  clickCount      Int       @default(0)
+  pageChangeCount Int       @default(0)
+  requestCount    Int       @default(0)
+  hasContainer    Boolean   @default(false)
+  hasLoadSignal   Boolean   @default(false)
+  hasSuccess      Boolean   @default(false)
+  hasFailure      Boolean   @default(false)
+  summary         Json?
+  candidate       Json?
+  match           Json?
+  discardedAt     DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  project     Project      @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  environment Environment  @relation(fields: [environmentId], references: [id], onDelete: Cascade)
+  grant       LoginGrant?  @relation(fields: [grantId], references: [id], onDelete: SetNull)
+  user        User         @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([projectId, environmentId, finishedAt])
+  @@index([grantId])
+  @@index([userId])
+}
