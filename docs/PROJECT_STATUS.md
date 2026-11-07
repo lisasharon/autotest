@@ -231,3 +231,57 @@ Git：当前目录没有 `.git`。分支、最近 30 条提交和 `git status` �
 - `docs/SNAPSHOT_SUMMARY.md`
 
 新增或改过默认值的写死限制：`maxGames` 默认 2000，`perGameMs` 默认 60000，`batchSize` 20，`batchMs` 180000，`catalogWalkMs` 30 分钟，`loadMoreSafetyCap` 2000，`SHOTS_PER_GAME` 3，`PAINT_GAP_MS` 4000，`SITE_LEAVE_STABLE_MS` 1500，每个厂商抽查默认 10。自动重试那一次已经不在点击路径上。投注仍然没有。
+
+## 诊断补充
+
+这次只读。没有改源码，没有写开发库。三条失败用例在测试库上单独重跑，完整输出分别在：
+
+- `/tmp/game-check-fail-1-mock-stop.log`
+- `/tmp/game-check-fail-2-cancel-queued.log`
+- `/tmp/game-check-fail-3-shelf-merge.log`
+
+三条都仍然失败。下面按这次的完整断言说明。
+
+### 三条失败用例
+
+**本地 Mock 完成授权、目录预览、跳过和停止，并且不保存明文登录态。** 停在第 998 行。前面的 `byKey.mystery.checkStatus` 期望 `FAILED`，这次已经通过。下一句期望 `byKey.mystery.evidence` 包含「启动请求失败」。实际证据是：「失败阶段：加载期限。加载超时/待确认。还没有游戏主体已就绪的证据 已到单款 4 秒期限……状态码 404。失败请求 GET /games/mystery 404。」后面的 `retried === true` 和「启动请求失败」原因没有执行到。当前 `clickAndJudge` 不把 404 写成「启动请求失败」，也不设置 `evidenceDetail.retried`；404 仍留在证据里，结论按加载期限写成失败。这是测试还在要求已经从点击路径拿掉的自动重试文案，属于测试过时。
+
+**取消排队中的任务后不会打开游戏。** 第 1081 行期望任务状态 `CANCELLED`，这次通过。第 1082 行期望 `hasLiveLogin` 为 false，实际为 true。第 1083 行「没有打开 `/games/lucky`」没有执行到。`cancelGameCheck` 对仍处于 `QUEUED` 的任务会写成 `CANCELLED`、`cancelRequested` 和 `finishedAt`，并调用 `noteBrowserStillOpen`，浏览器保持打开。同文件里「用户取消任务后浏览器仍然打开」要求的就是这个结果。所以「取消后浏览器必须关掉」是测试过时。这次用例自己没有调用 `processGameCheck`，失败点也不是游戏被点开。
+
+排队中的取消如何保证不开游戏：`processGameCheck` 见到 `finishedAt` 立刻返回；认领条件同时要求状态仍是 `QUEUED`、`finishedAt` 为空、`cancelRequested` 为 false。持有者循环每 5 秒只取 `QUEUED` 且 `finishedAt` 为空的任务。取消先落库时，这三处都不会进入点击。
+
+只读推演里的窗口：认领已经把状态改成 `RUNNING` 之后，取消只写 `cancelRequested`，不写 `finishedAt`。`runGameCheck` 在每款点击前查一次 `shouldCancel`，`clickAndJudge` 里下一次检查在 `locator.click` 之后。已经通过点击前检查的那一款仍会点开；后面的款会在下一轮点击前被跳过，记成「任务已停止，未启动」。`waitGap` 只在间隔开始时查一次取消，间隔本身不点游戏。因此漏洞限于「已经认领、并且当前这一款已经走过点击前检查」；纯排队、尚未认领的取消不会开游戏。
+
+**查看全部和分页会合并去重，资金链接不进入，发现完成也不等于检查通过。** 停在第 1311 行。期望预览键包含 `partial-1`、`new-1`、`new-2`、`new-3`、`new-4`、`new-5`。实际只有前四个，缺第 2 页的 `new-4` 和 `new-5`。`selectCatalogLinks` 仍会把「下一页」放进队列，测试期望和这条选择逻辑一致。`openCatalog` 用 `sameCatalog` 只比较路径名，忽略查询串；第 1 页已经停在 `/casino/category/new` 时，`?page=2` 被当成已经打开并直接返回。第 2 页没有加载。这是代码缺陷，不是测试过时。
+
+### 超过 500KB 的截图
+
+`captureViewport` 先调用 `judgeGameScreenshot`，再看字节数。超过 500KB 时返回空路径和「截图过大，未保存。」，同时仍带上这次的 `judgment` 和原始 `bytes`。`samplePaint` 对非空字节继续做 `scanPng` 和 `paintIsMeaningful`。像素判定会做。落盘被跳过。超限时 `paint.path` 为空，超时分支里的 `readable` 只看路径是否存在，所以超限截图到期限时更容易落成「画面证据不足」，即便像素已经读过。
+
+示教保存是另一条：`screenshotLargestSurface` 超过 500KB 就丢弃字节并记下未保存，那些字节不会再交给 `judgeGameScreenshot`。11 份示教快照里没有厂商代码 BG。按页面标题归类：Booming Games 4 份、BGaming 3 份、TADA 4 份。磁盘上的 `surface.png` 只有 2 个，都低于 500KB：Booming 的 `2026-11-07T10-08-34-057Z` 为 288128 字节，TADA 的 `2026-11-07T10-12-17-246Z` 为 152347 字节。其余 9 份的 `screenshotNote` 写明超过体积上限，没有文件可量。按这个记录估算：Booming 4 份里 3 份超限，BGaming 3 份全部超限，TADA 4 份里 3 份超限。
+
+### 示教规则和 clickAndJudge
+
+`clickAndJudge` 不查询 `GameParserRule`。`processGameCheck` 用 `activeObservedCriteria` 读出当前 `ACTIVE` 且 `basis` 为 `OBSERVED` 的规则，但传给 `runGameCheck` 的选择器仍是内置 `BUILTIN_PARSER.cardSelector`，`requireCanvas` 和 `requireTitle` 固定为 true。`vendorScope`、`ruleConfirmed` 只出现在入参类型上，函数体内没有读取。`requireCanvas` 和 `requireTitle` 只传给没有调用者的 `finishLegacy` 里的 `judgeEntry`。`batchBlockedReason` 固定返回空字符串。已保存规则会显示在规则版本和任务目录的 `ruleVersion`、`ruleLabel` 上。它不改变 `clickAndJudge` 的进入、失败或待确认结论。
+
+### 旧摘要标为 legacy 的方案
+
+开发库当前 `GameCheckItem` 共 18318 条。摘要以「待示教/待人工确认：已确认规则只适用于原来的厂商」开头的有 17868 条，状态都是 `NEEDS_HUMAN`。这次没有更新它们。
+
+建议加一列可空布尔 `legacy`，默认 false，只新增列，不删行。另一次明确执行的回填把上述开头的 17868 条设为 true。报告、导出和统计的默认查询加 `legacy = false`；单任务报告同时给出「已隐藏的旧摘要条数」，需要时再用显式参数把它们算进来。续跑断点仍按游戏键，不靠这列决定是否重测。在回填之前，也可以先在 `presentCheckResults` 和 `tallyStoredResults` 里用同一条摘要开头过滤，这样默认统计立刻排除它们，仍然不写库。
+
+### 最近一个任务
+
+只统计 `createdAt` 最新的任务 `cmw6b7rc6002lfxguh0uchytg`。状态 `FAILED`，目录 `/casino`，记录时间 `2026-11-07T19:17:59.718Z`，上限 2000，条目 7。没有待确认，没有跳过。
+
+| 厂商 | 通过 | 失败 | 待确认 | 跳过 |
+| --- | --- | --- | --- | --- |
+| SG | 3 | 2 | 0 | 0 |
+| TADA | 1 | 1 | 0 | 0 |
+
+失败原因按摘要开头归类。数字和游戏路径已去掉。
+
+| 摘要开头 | 状态 | 条数 |
+| --- | --- | --- |
+| 进入失败 | 失败 | 2 |
+| 加载超时/待确认 | 失败 | 1 |
