@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { describePreviewView } from "@/lib/catalog-snapshot-view";
 import { verifyBoundSnapshot, writeSnapshotMeta } from "@/lib/catalog-snapshot";
+import { parseDiscoveryCommand, presentDiscovery } from "@/lib/game-discovery-view";
 import { catalogSnapshotFile } from "@/lib/game-list-sync";
 
 const original = process.env.GAME_CATALOG_DIR;
@@ -70,5 +71,31 @@ describe("目录快照", () => {
     const matched = await verifyBoundSnapshot({ snapshotId: "snap-ready", projectId: "project-a", environmentId: "env-a", grantId: "grant-a", startPath: "/casino", casino: true });
     expect(matched.ok).toBe(true);
     if (matched.ok) expect(matched.catalogPath.includes(`${path.sep}env-a${path.sep}`)).toBe(true);
+  });
+
+  it("没有快照编号时说明在开始检查的弹窗里确认", async () => {
+    const missing = await verifyBoundSnapshot({ snapshotId: "", projectId: "project-a", environmentId: "env-a", grantId: "grant-a", startPath: "/casino", casino: false });
+    expect(missing.ok).toBe(false);
+    if (!missing.ok) {
+      expect(missing.message).toContain("开始抽查进入");
+      expect(missing.message).toContain("确认开始");
+    }
+  });
+
+  it("发现游戏统计使用整份目录，不被清单条数截成 100", () => {
+    const games = Array.from({ length: 120 }, (_, index) => ({ name: `游戏${index}`, gameKey: `g${index}`, vendor: "SG", catalogStatus: "UNKNOWN", statusText: "未标注" }));
+    const parsed = parseDiscoveryCommand({ section: "games", page: 1, pageSize: 10 });
+    if ("error" in parsed) throw new Error(parsed.error);
+    const view = presentDiscovery({
+      games,
+      requests: [],
+      catalogTotals: { discovered: 4634, open: 0, maintenance: 3, closed: 0, unknown: 4631 },
+      command: parsed.command,
+    });
+    expect(view.summary.discovered).toBe(4634);
+    expect(view.summary.maintenance).toBe(3);
+    expect(view.summary.unknown).toBe(4631);
+    expect(view.total).toBe(120);
+    expect(view.items).toHaveLength(10);
   });
 });

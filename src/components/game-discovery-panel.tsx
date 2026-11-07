@@ -208,7 +208,7 @@ export function GameDiscoveryPanel({
       </div>}
       {quiet ? null : <div className="space-y-1 text-xs text-slate-600">
         <p>游戏目录来源：{meta?.catalogSource || "页面渲染"}。请求是浏览器被动观察，不代表接口已批准，也不代表语义已验证。GET/HEAD 不会自动标成只读接口。</p>
-        <p>扫描时间 {formatTime(meta?.scannedAt)} · 环境 {meta?.environmentName || "当前授权环境"} · 页面 {meta?.startPath || "—"}。覆盖范围以本次实际打开的页面为准，不代表整个站点。最多检查数量是任务硬上限，不是已发现或已通过的数量。</p>
+        <p>扫描时间 {formatTime(meta?.scannedAt)} · 环境 {meta?.environmentName || "当前授权环境"} · 页面 {meta?.startPath || "—"}。发现游戏、已开启、维护中、关闭、页面未标注是这次目录扫描的全部结果，不随翻页改变。最多检查数量是任务硬上限，不是已发现或已通过的数量。</p>
         <p>目录状态只表示页面上看到的文字。没有维护或关闭标记、也还没有点击的游戏，检查结果是未检查。</p>
       </div>}
       {error ? <Alert>{error}</Alert> : null}
@@ -232,7 +232,7 @@ export function GameDiscoveryPanel({
           </Field>
           <Button type="button" variant="secondary" disabled={busy !== ""} onClick={() => void reload("games", { ...gameQuery, page: 1 })}>筛选</Button>
         </div>
-        <p className="mt-2 text-xs text-slate-500">当前筛选 {games.total} 个。勾选后可以复制。维护中和已关闭的游戏在检查后记为已跳过，检查前显示未检查。</p>
+        <p className="mt-2 text-xs text-slate-500">当前筛选 {games.total} 个。上面的统计是整份目录。勾选后可以复制。维护中和已关闭的游戏在检查后记为已跳过，检查前显示未检查。</p>
         <div className="mt-2 flex flex-wrap gap-2">
           <Button type="button" variant="secondary" disabled={selectedGames.length === 0 || busy !== ""} onClick={() => void copy("games", "selected", "tsv")}>复制选中行</Button>
           <Button type="button" variant="secondary" disabled={games.total === 0 || busy !== ""} onClick={() => void copy("games", "filtered", "tsv")}>复制当前筛选结果</Button>

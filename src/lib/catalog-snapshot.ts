@@ -48,6 +48,8 @@ export async function readSnapshotMeta(environmentId: string, snapshotId: string
   }
 }
 
+export const SNAPSHOT_CONFIRM_MESSAGE = "这次检查没有绑定当前目录快照。请在游戏接入检查页点「开始抽查进入」，再在弹窗里点「确认开始」。没有单独的确认页面。";
+
 export async function verifyBoundSnapshot(input: {
   snapshotId: string;
   projectId: string;
@@ -56,7 +58,7 @@ export async function verifyBoundSnapshot(input: {
   startPath: string;
   casino: boolean;
 }): Promise<{ ok: true; catalogPath: string; integrity: CatalogIntegrity | null } | { ok: false; message: string }> {
-  if (!input.snapshotId) return { ok: false, message: "请确认这次目录快照后再开始检查" };
+  if (!input.snapshotId) return { ok: false, message: SNAPSHOT_CONFIRM_MESSAGE };
   const meta = await readSnapshotMeta(input.environmentId, input.snapshotId);
   const same = meta
     && meta.status === "ready"

@@ -5,15 +5,15 @@ import { Prisma } from "@/generated/prisma/client";
 import { artifactDir } from "@/lib/config";
 import { ApiError } from "@/lib/errors";
 import { BUILTIN_PARSER, clampGameCount, classifySurfaceCard, countCards, GAME_CHECK_LIMITS, gameCheckLimits, parsePatrolOptions, RECOGNITION_RULE } from "@/lib/game-catalog";
-import { checkCountSummary, checkResultScope, formatCheckProgress, mergeCandidateResults, parseDiscoveryCommand, presentCheckResults, presentDiscovery, publicStopReason, reportHeadings, reportNextAction, tallyStoredResults } from "@/lib/game-discovery-view";
+import { checkCountSummary, checkResultScope, formatCheckProgress, mergeCandidateResults, parseDiscoveryCommand, presentCheckResults, presentDiscovery, publicStopReason, reportHeadings, reportNextAction, tallyStoredResults, type CatalogTotals } from "@/lib/game-discovery-view";
 import { redactText } from "@/lib/logger";
 import { observeGame } from "@/lib/observe-log";
 import { prisma, type AppUser } from "@/lib/prisma";
 import { isLoopbackHost } from "@/lib/sandbox";
 import { assessLaunchTeaching, buildSampleCandidate, matchCandidate, publicLaunchRequests, type SampleCandidate } from "@/lib/game-criteria";
 import { describeTeachingPhase, observedRuleReady, ruleGapMessage, teachingCollection, type TeachingPhase, type TeachingRecordView } from "@/lib/game-rule-state";
-import { allocateSnapshotVersion, verifyBoundSnapshot, writeSnapshotMeta } from "@/lib/catalog-snapshot";
-import { catalogIntegrity, catalogSnapshotFile } from "@/lib/game-list-sync";
+import { allocateSnapshotVersion, SNAPSHOT_CONFIRM_MESSAGE, verifyBoundSnapshot, writeSnapshotMeta } from "@/lib/catalog-snapshot";
+import { catalogIntegrity, catalogSnapshotFile, loadGameCatalog } from "@/lib/game-list-sync";
 import { isCasinoCatalogPath } from "@/runner/api-catalog";
 import { beginTeaching, closeStrayGamePages, finishTeaching, observeSampleGame, readGameCatalog, readPageSnapshot, releaseTeaching, runGameCheck, teachingStatus, type CatalogDiagnostics, type GameCheckDraft } from "@/runner/game-check-runner";
 import { captureTeachSnapshot } from "@/runner/teach-snapshot";
@@ -294,7 +294,7 @@ export async function previewGameCatalog(user: AppUser, input: unknown) {
     grant: presentGrant(grant),
     integrity,
   };
-  const discovery = discoveryPages(preview.games, preview.observations, preview.unclassified, [], correctionsFrom(grant.preview));
+  const discovery = discoveryPages(preview.games, preview.observations, preview.unclassified, [], correctionsFrom(grant.preview), catalogTotalsFrom(preview));
   await prisma.loginGrant.update({ where: { id: grant.id }, data: { preview: { ...preview, ...preservedTeaching(grant.preview) } as unknown as Prisma.InputJsonValue } });
   return { ...preview, discovery };
 }
@@ -307,7 +307,7 @@ export async function queryGameDiscovery(user: AppUser, input: unknown) {
   if ("error" in parsed) throw new ApiError(400, parsed.error);
   if (parsed.command.section === "results") return queryCheckResults(user, body.taskId || "", parsed.command);
   const stored = body.taskId ? await taskDiscovery(user, body.taskId) : await grantDiscovery(user, body.grantId || "");
-  const view = presentDiscovery({ games: stored.games, requests: stored.requests, unclassified: stored.unclassified, confirmedKeys: stored.confirmedKeys, command: parsed.command });
+  const view = presentDiscovery({ games: stored.games, requests: stored.requests, unclassified: stored.unclassified, confirmedKeys: stored.confirmedKeys, catalogTotals: stored.catalogTotals, command: parsed.command });
   if (parsed.command.scope === "selected" && view.items.length === 0) throw new ApiError(400, "没有匹配的选中行");
   if (parsed.command.format) return { format: parsed.command.format, count: view.items.length, text: view.text, summary: view.summary };
   return { summary: view.summary, total: view.total, page: parsed.command.page, pageSize: parsed.command.pageSize, items: view.items, meta: stored.meta };
@@ -427,16 +427,52 @@ export async function recordTeachingState(user: AppUser, input: unknown) {
   };
 }
 
-function discoveryPages(games: unknown, requests: unknown, unclassified: unknown, confirmedKeys: string[], corrections: PendingCorrection[] = []) {
+function catalogTotalsFrom(value: Record<string, unknown>): CatalogTotals | null {
+  const nested = value.counts && typeof value.counts === "object" ? value.counts as Record<string, unknown> : null;
+  const discovered = Number(value.discovered ?? nested?.total ?? 0);
+  if (!Number.isFinite(discovered) || discovered <= 0) return null;
+  return {
+    discovered,
+    open: Number(nested?.open ?? value.open ?? 0),
+    maintenance: Number(nested?.maintenance ?? value.maintenance ?? 0),
+    closed: Number(nested?.closed ?? value.closed ?? 0),
+    unknown: Number(nested?.unknown ?? value.unknown ?? 0),
+  };
+}
+
+async function snapshotGameRows(preview: Record<string, unknown>) {
+  const snapshotId = String(preview.snapshotId || "");
+  const environmentId = String(preview.environmentId || "");
+  if (!snapshotId || !environmentId) return null;
+  try {
+    const file = await loadGameCatalog(catalogSnapshotFile(environmentId, snapshotId));
+    if (!file || file.games.length === 0) return null;
+    return file.games.map((game) => ({
+      name: game.name,
+      gameKey: game.gameId,
+      vendor: game.providerCode,
+      statusText: game.maintenanceVisible ? "维护中" : "未标注",
+      catalogStatus: game.maintenanceVisible ? "MAINTENANCE" : "UNKNOWN",
+      foundVia: "接口清单",
+      recognition: "",
+      discoveredAt: game.firstSeenAt || "",
+    }));
+  } catch {
+    return null;
+  }
+}
+
+function discoveryPages(games: unknown, requests: unknown, unclassified: unknown, confirmedKeys: string[], corrections: PendingCorrection[] = [], catalogTotals: CatalogTotals | null = null) {
   const separated = applyCorrections(games, unclassified, corrections);
   const gamesCommand = parseDiscoveryCommand({ section: "games", page: 1, pageSize: 10 });
   const requestsCommand = parseDiscoveryCommand({ section: "requests", page: 1, pageSize: 10 });
   const otherCommand = parseDiscoveryCommand({ section: "unclassified", page: 1, pageSize: 10 });
   if ("error" in gamesCommand || "error" in requestsCommand || "error" in otherCommand) return null;
-  const gameView = presentDiscovery({ games: separated.games, requests, unclassified: separated.unclassified, confirmedKeys, command: gamesCommand.command });
-  const requestView = presentDiscovery({ games: separated.games, requests, unclassified: separated.unclassified, confirmedKeys, command: requestsCommand.command });
-  const otherView = presentDiscovery({ games: separated.games, requests, unclassified: separated.unclassified, confirmedKeys, command: otherCommand.command });
-  return { summary: { ...gameView.summary, unclassified: otherView.total }, games: { total: gameView.total, items: gameView.items }, requests: { total: requestView.total, items: requestView.items }, unclassified: { total: otherView.total, items: otherView.items } };
+  const gameView = presentDiscovery({ games: separated.games, requests, unclassified: separated.unclassified, confirmedKeys, catalogTotals, command: gamesCommand.command });
+  const requestView = presentDiscovery({ games: separated.games, requests, unclassified: separated.unclassified, confirmedKeys, catalogTotals, command: requestsCommand.command });
+  const otherView = presentDiscovery({ games: separated.games, requests, unclassified: separated.unclassified, confirmedKeys, catalogTotals, command: otherCommand.command });
+  const gameTotal = catalogTotals && gameView.total < catalogTotals.discovered ? catalogTotals.discovered : gameView.total;
+  return { summary: { ...gameView.summary, unclassified: otherView.total }, games: { total: gameTotal, items: gameView.items }, requests: { total: requestView.total, items: requestView.items }, unclassified: { total: otherView.total, items: otherView.items } };
 }
 
 async function queryCheckResults(user: AppUser, taskId: string, command: Parameters<typeof presentCheckResults>[1]) {
@@ -458,12 +494,14 @@ async function grantDiscovery(user: AppUser, grantId: string) {
   const grant = await usableGrant(user, grantId);
   const preview = grant.preview && typeof grant.preview === "object" ? grant.preview as Record<string, unknown> : {};
   const corrections = correctionsFrom(preview);
-  const separated = applyCorrections(preview.games, preview.unclassified, corrections);
+  const saved = await snapshotGameRows(preview);
+  const separated = applyCorrections(saved || preview.games, preview.unclassified, corrections);
   return {
     games: separated.games,
     requests: preview.observations,
     unclassified: separated.unclassified,
     confirmedKeys: confirmedKeysFrom(preview),
+    catalogTotals: catalogTotalsFrom(preview),
     meta: {
       catalogSource: String(preview.catalogSource || "页面渲染"),
       ruleLabel: String(preview.ruleLabel || "未经验证"),
@@ -501,6 +539,7 @@ async function taskDiscovery(user: AppUser, taskId: string) {
     requests: catalog.observations,
     unclassified: catalog.unclassified,
     confirmedKeys: confirmedKeysFrom(catalog),
+    catalogTotals: catalogTotalsFrom(catalog),
     meta: {
       catalogSource: String(catalog.source || "页面渲染"),
       ruleLabel: String(catalog.ruleLabel || (task.ruleVersion ? `已确认判据 v${task.ruleVersion}` : "未经验证")),
@@ -532,7 +571,7 @@ function publicStoredPreview(value: unknown) {
   const preview = value as Record<string, unknown>;
   if (!preview.startPath && preview.viewKind !== "scanning") return null;
   const scanning = preview.viewKind === "scanning";
-  const discovery = scanning ? null : discoveryPages(preview.games, preview.observations, preview.unclassified, confirmedKeysFrom(preview), correctionsFrom(preview));
+  const discovery = scanning ? null : discoveryPages(preview.games, preview.observations, preview.unclassified, confirmedKeysFrom(preview), correctionsFrom(preview), catalogTotalsFrom(preview));
   return {
     startPath: String(preview.startPath || ""),
     needsHuman: scanning ? false : Boolean(preview.needsHuman),
@@ -928,7 +967,7 @@ export async function createGameCheck(user: AppUser, input: unknown) {
   if (!preview || preview.startPath !== startPath) throw new ApiError(400, "请先预览当前目录页面，确认游戏清单后再开始");
   if (preview.viewKind === "failed" || preview.viewKind === "failed-old") throw new ApiError(400, "本次预览失败，不能用旧快照开始检查");
   const snapshotId = String(body.snapshotId || "");
-  if (!snapshotId || snapshotId !== preview.snapshotId) throw new ApiError(400, "请确认这次目录快照后再开始检查");
+  if (!snapshotId || snapshotId !== preview.snapshotId) throw new ApiError(400, SNAPSHOT_CONFIRM_MESSAGE);
   const bound = await verifyBoundSnapshot({
     snapshotId,
     projectId: grant.projectId,

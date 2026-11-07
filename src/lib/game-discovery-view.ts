@@ -134,18 +134,31 @@ export function gameRowId(game: { gameKey?: string; name?: string }) {
   return `${game.gameKey || ""}|${game.name || ""}`.slice(0, 120);
 }
 
+export type CatalogTotals = {
+  discovered: number;
+  open: number;
+  maintenance: number;
+  closed: number;
+  unknown: number;
+};
+
 export function presentDiscovery(input: {
   games: unknown;
   requests: unknown;
   unclassified?: unknown;
   confirmedKeys?: string[];
+  catalogTotals?: CatalogTotals | null;
   command: DiscoveryCommand;
 }) {
   const confirmed = new Set(input.confirmedKeys || []);
   const games = normalizeGames(input.games, confirmed);
   const requests = normalizeRequests(input.requests);
   const unclassified = normalizeUnclassified(input.unclassified);
-  const summary = discoverySummary(games, requests, unclassified.length);
+  const counted = discoverySummary(games, requests, unclassified.length);
+  const totals = input.catalogTotals;
+  const summary = totals && totals.discovered >= games.length
+    ? { ...counted, discovered: totals.discovered, open: totals.open, maintenance: totals.maintenance, closed: totals.closed, unknown: totals.unknown }
+    : counted;
   if (input.command.section === "unclassified") {
     const filtered = filterGames(unclassified, input.command);
     return { summary, total: filtered.length, items: filtered.slice((input.command.page - 1) * input.command.pageSize, input.command.page * input.command.pageSize), text: "" };
@@ -327,7 +340,7 @@ function normalizeGames(value: unknown, confirmed: Set<string>): DiscoveryGameRo
       executable: canLaunchGame(catalogStatus, isConfirmed),
       confirmed: isConfirmed,
     }];
-  }).slice(0, 100);
+  });
 }
 
 function normalizeUnclassified(value: unknown): DiscoveryGameRow[] {
@@ -355,7 +368,7 @@ function normalizeUnclassified(value: unknown): DiscoveryGameRow[] {
       executable: false,
       confirmed: false,
     }];
-  }).slice(0, 100);
+  });
 }
 
 function normalizeRequests(value: unknown): DiscoveryRequestRow[] {
@@ -396,7 +409,7 @@ function normalizeRequests(value: unknown): DiscoveryRequestRow[] {
       review,
       writeNote: method && method !== "GET" && method !== "HEAD" ? "写请求，只记录，未重放" : "",
     }];
-  }).slice(0, 100);
+  });
 }
 
 export type CheckResultRow = {
