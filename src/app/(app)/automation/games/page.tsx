@@ -9,6 +9,7 @@ import { Alert, Badge, Button, Field, Menu, Select, TextInput } from "@/componen
 import { api } from "@/lib/client";
 import { catalogStatusLabel, gameTaskStatusLabel } from "@/lib/labels";
 import { describePreviewView } from "@/lib/catalog-snapshot-view";
+import { SHELF_SCAN_EXPLANATION, shelfScanLabel } from "@/lib/shelf-scan-view";
 import { collectStartBlockers, teachingUiPhase, type TeachingPhase, type TeachingRecordView } from "@/lib/game-rule-state";
 import { readGamePageState, writeGamePageState, type GameListQuery, type GamePageTab, type GameTeachingView, type RequestListQuery } from "@/lib/game-page-state";
 
@@ -36,7 +37,23 @@ type GameRow = { name: string; gameKey: string; vendor: string; statusText: stri
 type Diagnostic = { pagePath: string; selector: string; anchorCount: number; matched: number; samples: Array<{ tag: string; text: string; path: string }>; reason: string };
 type Observation = { method: string; path: string; queryNames: string[]; status: number; contentType: string; review: string };
 type Integrity = { complete: boolean; label: string; expectedTotal: number | null; receivedPages: number; expectedPages: number | null; missingPages: number[]; collected: number; unique: number; investigations: Array<{ providerCode: string; totalRecord: number | null; lobbyGameCounts: number | null; pageGameCounts: number | null; note: string }> };
-type Preview = { startPath?: string; needsHuman: boolean; notice: string; discovered: number; counts: Counts; diagnostics: Diagnostic | null; ruleLabel: string; ruleConfirmed?: boolean; scannedAt?: string; games: GameRow[]; observations?: Observation[]; catalogSource?: string; warning?: string; discovery?: DiscoveryInitial | null; integrity?: Integrity | null; snapshotId?: string; version?: number; startedAt?: string; finishedAt?: string; snapshotSource?: string; viewKind?: string; failureNote?: string; failureAt?: string; grantId?: string };
+type ShelfScan = { slug: string; path: string; kind: "all" | "category" | "provider"; totalRecord: number | null; collected: number | null; depth: string; complete: boolean; fullyScanned: boolean; firstPageOnly: boolean; note: string };
+type Preview = { startPath?: string; needsHuman: boolean; notice: string; discovered: number; counts: Counts; diagnostics: Diagnostic | null; ruleLabel: string; ruleConfirmed?: boolean; scannedAt?: string; games: GameRow[]; observations?: Observation[]; catalogSource?: string; warning?: string; discovery?: DiscoveryInitial | null; integrity?: Integrity | null; shelves?: ShelfScan[]; snapshotId?: string; version?: number; startedAt?: string; finishedAt?: string; snapshotSource?: string; viewKind?: string; failureNote?: string; failureAt?: string; grantId?: string };
+
+function ShelfScanNote({ shelves }: { shelves?: ShelfScan[] }) {
+  const rows = (shelves || []).filter((item) => item.kind !== "provider");
+  const providerFirstPage = (shelves || []).filter((item) => item.kind === "provider" && item.firstPageOnly).length;
+  if (!rows.length && !providerFirstPage) return null;
+  return (
+    <div className="mt-2 rounded-md border border-[#e6e9f2] bg-white p-2 text-xs text-slate-600">
+      <p>{SHELF_SCAN_EXPLANATION}</p>
+      {rows.map((item) => (
+        <p key={`${item.kind}-${item.slug}`} className="mt-1">{shelfScanLabel(item)}</p>
+      ))}
+      {providerFirstPage ? <p className="mt-1">厂商目录里有 {providerFirstPage} 个只读了第一页，读取可以通过，货架没有收齐。</p> : null}
+    </div>
+  );
+}
 type ConfirmedRule = { version: number; label: string; vendor: string; gameType: string; sampleName: string; confirmedAt: string; confirmedBy: string; requireCanvas: boolean; requireTitle: boolean; successText?: string; failureText?: string; locator?: string; locatorSource?: string; timeoutMs?: string };
 type TeachingState = { phase: TeachingPhase; label: string; reason: string; blocker: string; records: TeachingRecordView[]; rule: ConfirmedRule | null };
 
@@ -108,7 +125,12 @@ export default function GameChecksPage() {
         setSession(data.session);
         setGrant(data.item);
         setPreview((current) => {
-          if (current || !data.preview) return current;
+          if (!data.preview) return current;
+          if (current) {
+            if (current.shelves?.length || !data.preview.shelves?.length) return current;
+            if (data.preview.snapshotId && current.snapshotId && data.preview.snapshotId !== current.snapshotId) return current;
+            return { ...current, shelves: data.preview.shelves };
+          }
           if (data.preview.startPath && data.preview.startPath !== startPathRef.current) return current;
           return data.preview;
         });
@@ -627,6 +649,7 @@ export default function GameChecksPage() {
                   ))}
                 </div>
               ) : <p className="text-xs text-slate-500">可以开始检查。维护中和关闭的游戏只记录并跳过。</p>}
+              <ShelfScanNote shelves={preview?.shelves} />
               <details>
                 <summary className="cursor-pointer text-sm font-medium text-slate-900">诊断详情</summary>
                 <div className="mt-2 space-y-2 text-xs text-slate-700">
@@ -699,6 +722,7 @@ export default function GameChecksPage() {
                     <p className={preview.integrity.complete ? "text-emerald-700" : "text-amber-800"}>{preview.integrity.label}</p>
                     <p className="mt-1 text-slate-600">预期 totalRecord {preview.integrity.expectedTotal ?? "无"} · 已收到 {preview.integrity.receivedPages}{preview.integrity.expectedPages != null ? `/${preview.integrity.expectedPages}` : ""} 页 · 已收集 {preview.integrity.collected} 条 · 去重 {preview.integrity.unique} · 缺少 {preview.integrity.missingPages.length ? preview.integrity.missingPages.join("、") : "无"} 页</p>
                     <p className="mt-1 text-slate-600">本次候选 {preview.counts.open + preview.counts.unknown} 个，维护中和关闭的会跳过。开始后串行打开，一次只进一款。不会下注、旋转、购买、存款、提款或领取活动。</p>
+                    <ShelfScanNote shelves={preview.shelves} />
                     {preview.integrity.investigations.length ? preview.integrity.investigations.map((item) => (
                       <p key={item.providerCode} className="mt-1 text-amber-800">{item.providerCode} 待调查：厂商页 totalRecord {item.totalRecord ?? "无"}，大厅 game_counts {item.lobbyGameCounts ?? "无"}，厂商页 game_counts {item.pageGameCounts ?? "无"}。两处计数都保留，不会互相覆盖。</p>
                     )) : null}

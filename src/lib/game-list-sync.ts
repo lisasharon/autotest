@@ -33,7 +33,44 @@ export type CategoryCoverage = {
   totalPage: number | null;
   pageGameCounts: number | null;
   receivedPages: number[];
+  /** depth 为 full 且收集条数等于该货架 totalRecord。与 complete 无关。 */
+  fullyScanned: boolean;
 };
+
+export function categoryFullyScanned(item: { depth?: string; collected?: number | null; totalRecord?: number | null }) {
+  return item.depth === "full" && typeof item.collected === "number" && typeof item.totalRecord === "number" && item.collected === item.totalRecord;
+}
+
+export type ShelfScanRow = {
+  slug: string;
+  path: string;
+  kind: CategoryCoverage["kind"];
+  totalRecord: number | null;
+  collected: number | null;
+  depth: CategoryCoverage["depth"];
+  complete: boolean;
+  fullyScanned: boolean;
+  firstPageOnly: boolean;
+  note: string;
+};
+
+export function shelfScanRows(categories: Array<Pick<CategoryCoverage, "slug" | "path" | "kind" | "totalRecord" | "collected" | "depth" | "complete" | "incompleteReason">>): ShelfScanRow[] {
+  return categories.map((item) => {
+    const firstPageOnly = item.depth === "first" || item.incompleteReason === "仅第一页";
+    return {
+      slug: item.slug,
+      path: item.path,
+      kind: item.kind,
+      totalRecord: item.totalRecord,
+      collected: item.collected,
+      depth: item.depth,
+      complete: item.complete,
+      fullyScanned: categoryFullyScanned(item),
+      firstPageOnly,
+      note: firstPageOnly ? "仅第一页" : item.incompleteReason,
+    };
+  });
+}
 
 export type ProviderCoverage = {
   providerCode: string;
@@ -521,6 +558,7 @@ export function catalogSummary(file: GameCatalogFile) {
         depth: item.depth,
         pages: item.pages,
         complete: item.complete,
+        fullyScanned: categoryFullyScanned(item),
         incompleteReason: item.incompleteReason,
         emptyStateCopy: item.emptyStateCopy,
       };
@@ -571,6 +609,9 @@ export async function loadGameCatalog(filePath: string): Promise<GameCatalogFile
   try {
     const parsed = JSON.parse(await readFile(filePath, "utf8")) as Partial<GameCatalogFile>;
     if (!parsed || !Array.isArray(parsed.games)) return null;
+    if (Array.isArray(parsed.categories)) {
+      parsed.categories = parsed.categories.map((item) => ({ ...item, fullyScanned: categoryFullyScanned(item) }));
+    }
     return parsed as GameCatalogFile;
   } catch {
     return null;

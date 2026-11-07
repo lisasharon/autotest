@@ -1,6 +1,7 @@
 import { gameCheckLimits, listedCatalogStatus, observationFromUrl, parseCatalogProgress, type GameCard, type ObservedRequest, type SurfaceCard } from "@/lib/game-catalog";
 import {
   accumulatePages,
+  categoryFullyScanned,
   catalogSourceDiff,
   categoryTargetFromPath,
   confirmAccumulatedList,
@@ -226,6 +227,7 @@ export async function buildApiGameCatalog(input: { page: import("playwright").Pa
         emptyStateCopy: empty ? emptyCopy : "",
         loadMoreLimit: budget,
         depth,
+        fullyScanned: categoryFullyScanned({ depth, collected: shallow ? null : accumulated.games.length, totalRecord: bucket?.totalRecord ?? null }),
         totalPage: bucket?.totalPage ?? null,
         pageGameCounts: target.kind === "provider" ? bucket?.pageGameCounts ?? null : null,
         receivedPages,
@@ -412,7 +414,7 @@ async function readProviderDirectory(page: import("playwright").Page) {
 }
 
 function emptyCoverage(target: { kind: "all" | "category" | "provider"; slug: string; path: string }, reason: string): CategoryCoverage {
-  return { path: target.path, slug: target.slug, apiKey: "", kind: target.kind, totalRecord: null, collected: 0, pages: 0, complete: false, incompleteReason: reason, displayedShown: null, displayedTotal: null, emptyStateCopy: "", loadMoreLimit: null, depth: "", totalPage: null, pageGameCounts: null, receivedPages: [] };
+  return { path: target.path, slug: target.slug, apiKey: "", kind: target.kind, totalRecord: null, collected: 0, pages: 0, complete: false, fullyScanned: false, incompleteReason: reason, displayedShown: null, displayedTotal: null, emptyStateCopy: "", loadMoreLimit: null, depth: "", totalPage: null, pageGameCounts: null, receivedPages: [] };
 }
 
 async function readCategoryLinks(page: import("playwright").Page): Promise<PageLink[]> {

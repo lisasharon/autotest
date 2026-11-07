@@ -1,0 +1,57 @@
+{
+  "purpose": "观察笔记。不参与类型判断，不影响执行权限、技术能力和可玩状态。报告不读取本文件做结论。",
+  "countObservedAt": "2026-11-07T11:59:21.666Z",
+  "countNote": "游戏数量来自该时刻的一份目录快照，全站 4634。换一份快照后数量会变，本文件不会自动更新。",
+  "adapterStatusValues": ["无", "已观察"],
+  "providers": [
+    {
+      "providerCode": "BG",
+      "gameCount": 265,
+      "countObservedAt": "2026-11-07T11:59:21.666Z",
+      "sample": "Arabian Spins",
+      "surface": "混合",
+      "launchSteps": "启动弹窗是语言切换：页面写明浏览器语言为中文，但启动游戏的语言是 English，并询问是否切换成中文，选项为否、是、不再显示。画面有 canvas，同时能读到「赌注」「余额」「赢得」。",
+      "protocol": "未知",
+      "protocolNote": "",
+      "adapterStatus": "已观察"
+    },
+    {
+      "providerCode": "BGaming",
+      "gameCount": 311,
+      "countObservedAt": "2026-11-07T11:59:21.666Z",
+      "sample": "Alien Fruits",
+      "surface": "混合",
+      "launchSteps": "游戏画面有 canvas。旋转请求含 command、options.bet，响应含 balance、outcome.wins、options.available_bets。",
+      "protocol": "有",
+      "protocolNote": "旋转请求含 command、options.bet，响应含 balance、outcome.wins、options.available_bets。",
+      "adapterStatus": "已观察"
+    },
+    {
+      "providerCode": "TADA",
+      "gameCount": 286,
+      "countObservedAt": "2026-11-07T11:59:21.666Z",
+      "sample": "3 Coin Wild Tiger",
+      "surface": "Canvas",
+      "launchSteps": "启动是「继续、PLAY」。进入后画面 DOM 只有三个句点，主体是 canvas。",
+      "protocol": "未知",
+      "protocolNote": "",
+      "adapterStatus": "已观察"
+    },
+    { "providerCode": "SG", "gameCount": 785, "countObservedAt": "2026-11-07T11:59:21.666Z", "sample": "", "surface": "未知", "launchSteps": "未知", "protocol": "未知", "protocolNote": "", "adapterStatus": "无" },
+    { "providerCode": "OAHSD", "gameCount": 746, "countObservedAt": "2026-11-07T11:59:21.666Z", "sample": "", "surface": "未知", "launchSteps": "未知", "protocol": "未知", "protocolNote": "", "adapterStatus": "无" },
+    { "providerCode": "PP", "gameCount": 740, "countObservedAt": "2026-11-07T11:59:21.666Z", "sample": "", "surface": "未知", "launchSteps": "未知", "protocol": "未知", "protocolNote": "", "adapterStatus": "无" },
+    { "providerCode": "RT", "gameCount": 406, "countObservedAt": "2026-11-07T11:59:21.666Z", "sample": "", "surface": "未知", "launchSteps": "未知", "protocol": "未知", "protocolNote": "", "adapterStatus": "无" },
+    { "providerCode": "NE", "gameCount": 212, "countObservedAt": "2026-11-07T11:59:21.666Z", "sample": "", "surface": "未知", "launchSteps": "未知", "protocol": "未知", "protocolNote": "", "adapterStatus": "无" },
+    { "providerCode": "CQ9", "gameCount": 181, "countObservedAt": "2026-11-07T11:59:21.666Z", "sample": "", "surface": "未知", "launchSteps": "未知", "protocol": "未知", "protocolNote": "", "adapterStatus": "无" },
+    { "providerCode": "PG", "gameCount": 179, "countObservedAt": "2026-11-07T11:59:21.666Z", "sample": "", "surface": "未知", "launchSteps": "未知", "protocol": "未知", "protocolNote": "", "adapterStatus": "无" },
+    { "providerCode": "NLC", "gameCount": 140, "countObservedAt": "2026-11-07T11:59:21.666Z", "sample": "", "surface": "未知", "launchSteps": "未知", "protocol": "未知", "protocolNote": "", "adapterStatus": "无" },
+    { "providerCode": "OAJDB", "gameCount": 90, "countObservedAt": "2026-11-07T11:59:21.666Z", "sample": "", "surface": "未知", "launchSteps": "未知", "protocol": "未知", "protocolNote": "", "adapterStatus": "无" },
+    { "providerCode": "INOUT", "gameCount": 80, "countObservedAt": "2026-11-07T11:59:21.666Z", "sample": "", "surface": "未知", "launchSteps": "未知", "protocol": "未知", "protocolNote": "", "adapterStatus": "无" },
+    { "providerCode": "BTG", "gameCount": 78, "countObservedAt": "2026-11-07T11:59:21.666Z", "sample": "", "surface": "未知", "launchSteps": "未知", "protocol": "未知", "protocolNote": "", "adapterStatus": "无" },
+    { "providerCode": "OAFC", "gameCount": 73, "countObservedAt": "2026-11-07T11:59:21.666Z", "sample": "", "surface": "未知", "launchSteps": "未知", "protocol": "未知", "protocolNote": "", "adapterStatus": "无" },
+    { "providerCode": "EVO", "gameCount": 35, "countObservedAt": "2026-11-07T11:59:21.666Z", "sample": "", "surface": "未知", "launchSteps": "未知", "protocol": "未知", "protocolNote": "", "adapterStatus": "无" },
+    { "providerCode": "ENE", "gameCount": 25, "countObservedAt": "2026-11-07T11:59:21.666Z", "sample": "", "surface": "未知", "launchSteps": "未知", "protocol": "未知", "protocolNote": "", "adapterStatus": "无" },
+    { "providerCode": "MB", "gameCount": 1, "countObservedAt": "2026-11-07T11:59:21.666Z", "sample": "", "surface": "未知", "launchSteps": "未知", "protocol": "未知", "protocolNote": "", "adapterStatus": "无" },
+    { "providerCode": "XMTY", "gameCount": 1, "countObservedAt": "2026-11-07T11:59:21.666Z", "sample": "", "surface": "未知", "launchSteps": "未知", "protocol": "未知", "protocolNote": "", "adapterStatus": "无" }
+  ]
+}

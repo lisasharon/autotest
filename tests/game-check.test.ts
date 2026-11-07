@@ -1489,7 +1489,7 @@ describe("游戏接入检查", () => {
       expect(saved.categories.find((item) => item.slug === "blank")).toMatchObject({ complete: true, incompleteReason: "空分类，已确认" });
       expect(saved.categories.find((item) => item.slug === "blank")?.emptyStateCopy).toContain("暂无游戏");
       const providerCategory = summary.categories.find((item) => item.path === "/casino/category/provider/ACME");
-      expect(providerCategory).toMatchObject({ depth: "first", totalRecord: 2, totalPage: 3, incompleteReason: "仅第一页" });
+      expect(providerCategory).toMatchObject({ depth: "first", totalRecord: 2, totalPage: 3, incompleteReason: "仅第一页", fullyScanned: false });
       expect(providerCategory && "collected" in providerCategory).toBe(false);
       expect(summary.providers).toEqual([
         { providerCode: "ACME", totalRecord: 2, lobbyGameCounts: 2, pageGameCounts: 2, consistent: true },

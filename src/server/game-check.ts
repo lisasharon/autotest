@@ -13,7 +13,7 @@ import { isLoopbackHost } from "@/lib/sandbox";
 import { assessLaunchTeaching, buildSampleCandidate, matchCandidate, publicLaunchRequests, type SampleCandidate } from "@/lib/game-criteria";
 import { describeTeachingPhase, observedRuleReady, ruleGapMessage, teachingCollection, type TeachingPhase, type TeachingRecordView } from "@/lib/game-rule-state";
 import { allocateSnapshotVersion, writeSnapshotMeta } from "@/lib/catalog-snapshot";
-import { catalogIntegrity, catalogSnapshotFile, loadGameCatalog } from "@/lib/game-list-sync";
+import { catalogIntegrity, catalogSnapshotFile, loadGameCatalog, shelfScanRows, type ShelfScanRow } from "@/lib/game-list-sync";
 import { isCasinoCatalogPath } from "@/runner/api-catalog";
 import { beginTeaching, closeStrayGamePages, finishTeaching, observeSampleGame, readGameCatalog, readPageSnapshot, releaseTeaching, runGameCheck, teachingStatus, type CatalogDiagnostics, type GameCheckDraft } from "@/runner/game-check-runner";
 import { captureTeachSnapshot } from "@/runner/teach-snapshot";
@@ -293,6 +293,7 @@ export async function previewGameCatalog(user: AppUser, input: unknown) {
     pendingCorrections: correctionsFrom(grant.preview),
     grant: presentGrant(grant),
     integrity,
+    shelves: catalog ? shelfScanRows(catalog.categories) : [],
   };
   const discovery = discoveryPages(preview.games, preview.observations, preview.unclassified, [], correctionsFrom(grant.preview), catalogTotalsFrom(preview));
   await prisma.loginGrant.update({ where: { id: grant.id }, data: { preview: { ...preview, ...preservedTeaching(grant.preview) } as unknown as Prisma.InputJsonValue } });
@@ -441,6 +442,7 @@ function catalogTotalsFrom(value: Record<string, unknown>): CatalogTotals | null
 }
 
 const snapshotRowCache = new Map<string, Array<{ name: string; gameKey: string; vendor: string; statusText: string; catalogStatus: string; foundVia: string; recognition: string; discoveredAt: string }>>();
+const snapshotShelfCache = new Map<string, ShelfScanRow[]>();
 
 async function snapshotGameRows(preview: Record<string, unknown>) {
   const snapshotId = String(preview.snapshotId || "");
@@ -451,7 +453,9 @@ async function snapshotGameRows(preview: Record<string, unknown>) {
   if (cached) return cached;
   try {
     const file = await loadGameCatalog(catalogSnapshotFile(environmentId, snapshotId));
-    if (!file || file.games.length === 0) return null;
+    if (!file) return null;
+    snapshotShelfCache.set(cacheKey, shelfScanRows(file.categories || []));
+    if (file.games.length === 0) return null;
     const rows = file.games.map((game) => {
       const status = listedCatalogStatus(game);
       return {
@@ -469,6 +473,23 @@ async function snapshotGameRows(preview: Record<string, unknown>) {
     return rows;
   } catch {
     return null;
+  }
+}
+
+async function snapshotShelves(preview: Record<string, unknown>): Promise<ShelfScanRow[]> {
+  const snapshotId = String(preview.snapshotId || "");
+  const environmentId = String(preview.environmentId || "");
+  if (!snapshotId || !environmentId) return [];
+  const cacheKey = `${environmentId}/${snapshotId}`;
+  const cached = snapshotShelfCache.get(cacheKey);
+  if (cached) return cached;
+  try {
+    const file = await loadGameCatalog(catalogSnapshotFile(environmentId, snapshotId));
+    const shelves = shelfScanRows(file?.categories || []);
+    snapshotShelfCache.set(cacheKey, shelves);
+    return shelves;
+  } catch {
+    return [];
   }
 }
 
@@ -593,6 +614,7 @@ async function publicStoredPreview(value: unknown) {
   if (!preview.startPath && preview.viewKind !== "scanning") return null;
   const scanning = preview.viewKind === "scanning";
   const rows = scanning ? null : await snapshotGameRows(preview);
+  const shelves = scanning ? [] : await snapshotShelves(preview);
   const totals = rows?.length ? totalsFromRows(rows) : catalogTotalsFrom(preview);
   const discovery = scanning ? null : discoveryPages(rows || preview.games, preview.observations, preview.unclassified, confirmedKeysFrom(preview), correctionsFrom(preview), totals);
   return {
@@ -608,6 +630,7 @@ async function publicStoredPreview(value: unknown) {
     catalogSource: String(preview.catalogSource || "页面渲染"),
     games: scanning || !Array.isArray(preview.games) ? [] : preview.games,
     integrity: !scanning && preview.integrity && typeof preview.integrity === "object" ? preview.integrity : null,
+    shelves,
     discovery,
     snapshotId: String(scanning ? preview.scanningSnapshotId || "" : preview.snapshotId || ""),
     version: Number(scanning ? preview.scanningVersion || 0 : preview.version || 0),
