@@ -4,7 +4,7 @@ import path from "node:path";
 import { Prisma } from "@/generated/prisma/client";
 import { artifactDir } from "@/lib/config";
 import { ApiError } from "@/lib/errors";
-import { BUILTIN_PARSER, clampGameCount, classifySurfaceCard, countCards, GAME_CHECK_LIMITS, gameCheckLimits, parsePatrolOptions, RECOGNITION_RULE } from "@/lib/game-catalog";
+import { BUILTIN_PARSER, clampGameCount, classifySurfaceCard, countCards, GAME_CHECK_LIMITS, gameCheckLimits, listedCatalogStatus, parsePatrolOptions, RECOGNITION_RULE } from "@/lib/game-catalog";
 import { checkCountSummary, checkResultScope, formatCheckProgress, mergeCandidateResults, parseDiscoveryCommand, presentCheckResults, presentDiscovery, publicStopReason, reportHeadings, reportNextAction, tallyStoredResults, type CatalogTotals } from "@/lib/game-discovery-view";
 import { redactText } from "@/lib/logger";
 import { observeGame } from "@/lib/observe-log";
@@ -12,7 +12,7 @@ import { prisma, type AppUser } from "@/lib/prisma";
 import { isLoopbackHost } from "@/lib/sandbox";
 import { assessLaunchTeaching, buildSampleCandidate, matchCandidate, publicLaunchRequests, type SampleCandidate } from "@/lib/game-criteria";
 import { describeTeachingPhase, observedRuleReady, ruleGapMessage, teachingCollection, type TeachingPhase, type TeachingRecordView } from "@/lib/game-rule-state";
-import { allocateSnapshotVersion, SNAPSHOT_CONFIRM_MESSAGE, verifyBoundSnapshot, writeSnapshotMeta } from "@/lib/catalog-snapshot";
+import { allocateSnapshotVersion, writeSnapshotMeta } from "@/lib/catalog-snapshot";
 import { catalogIntegrity, catalogSnapshotFile, loadGameCatalog } from "@/lib/game-list-sync";
 import { isCasinoCatalogPath } from "@/runner/api-catalog";
 import { beginTeaching, closeStrayGamePages, finishTeaching, observeSampleGame, readGameCatalog, readPageSnapshot, releaseTeaching, runGameCheck, teachingStatus, type CatalogDiagnostics, type GameCheckDraft } from "@/runner/game-check-runner";
@@ -133,7 +133,7 @@ export async function currentGameLogin(user: AppUser, projectId: string, environ
         session: interpretBrowserSession({ now: Date.now(), grantStatus: "", expiresAt: null, localOwned: false, heartbeatAt: null, closedReason: "", pageAuth: "unknown", boundTaskId: "" }),
       };
     }
-    return { item: presentGrant(historical), session: await describeGrantSession(historical), preview: publicStoredPreview(historical.preview) };
+    return { item: presentGrant(historical), session: await describeGrantSession(historical), preview: await publicStoredPreview(historical.preview) };
   }
   let current = grant;
   const clockPast = grant.status === "AUTHORIZED" && Boolean(grant.expiresAt && grant.expiresAt.getTime() <= Date.now());
@@ -144,7 +144,7 @@ export async function currentGameLogin(user: AppUser, projectId: string, environ
   }
   const session = await describeGrantSession(current);
   if (!(session.grant === "AUTHORIZED" && session.connection === "owned")) releaseTeaching(grant.id);
-  return { item: presentGrant(current), session, preview: publicStoredPreview(current.preview) };
+  return { item: presentGrant(current), session, preview: await publicStoredPreview(current.preview) };
 }
 
 export function batchBlockedReason(input: { kind: string; host: string; confirmed: boolean; phase?: TeachingPhase; reason?: string }) {
@@ -440,23 +440,33 @@ function catalogTotalsFrom(value: Record<string, unknown>): CatalogTotals | null
   };
 }
 
+const snapshotRowCache = new Map<string, Array<{ name: string; gameKey: string; vendor: string; statusText: string; catalogStatus: string; foundVia: string; recognition: string; discoveredAt: string }>>();
+
 async function snapshotGameRows(preview: Record<string, unknown>) {
   const snapshotId = String(preview.snapshotId || "");
   const environmentId = String(preview.environmentId || "");
   if (!snapshotId || !environmentId) return null;
+  const cacheKey = `${environmentId}/${snapshotId}`;
+  const cached = snapshotRowCache.get(cacheKey);
+  if (cached) return cached;
   try {
     const file = await loadGameCatalog(catalogSnapshotFile(environmentId, snapshotId));
     if (!file || file.games.length === 0) return null;
-    return file.games.map((game) => ({
-      name: game.name,
-      gameKey: game.gameId,
-      vendor: game.providerCode,
-      statusText: game.maintenanceVisible ? "维护中" : "未标注",
-      catalogStatus: game.maintenanceVisible ? "MAINTENANCE" : "UNKNOWN",
-      foundVia: "接口清单",
-      recognition: "",
-      discoveredAt: game.firstSeenAt || "",
-    }));
+    const rows = file.games.map((game) => {
+      const status = listedCatalogStatus(game);
+      return {
+        name: game.name,
+        gameKey: game.gameId,
+        vendor: game.providerCode,
+        statusText: status.statusText,
+        catalogStatus: status.catalogStatus,
+        foundVia: "接口清单",
+        recognition: "",
+        discoveredAt: game.firstSeenAt || "",
+      };
+    });
+    snapshotRowCache.set(cacheKey, rows);
+    return rows;
   } catch {
     return null;
   }
@@ -501,7 +511,7 @@ async function grantDiscovery(user: AppUser, grantId: string) {
     requests: preview.observations,
     unclassified: separated.unclassified,
     confirmedKeys: confirmedKeysFrom(preview),
-    catalogTotals: catalogTotalsFrom(preview),
+    catalogTotals: saved?.length ? totalsFromRows(separated.games as Array<{ catalogStatus?: string }>) : catalogTotalsFrom(preview),
     meta: {
       catalogSource: String(preview.catalogSource || "页面渲染"),
       ruleLabel: String(preview.ruleLabel || "未经验证"),
@@ -566,18 +576,31 @@ function candidateSnapshot(value: unknown) {
   }).slice(0, 100);
 }
 
-function publicStoredPreview(value: unknown) {
+function totalsFromRows(rows: Array<{ catalogStatus?: string }>): CatalogTotals {
+  const totals = { discovered: rows.length, open: 0, maintenance: 0, closed: 0, unknown: 0 };
+  for (const row of rows) {
+    if (row.catalogStatus === "OPEN") totals.open += 1;
+    else if (row.catalogStatus === "MAINTENANCE") totals.maintenance += 1;
+    else if (row.catalogStatus === "CLOSED") totals.closed += 1;
+    else totals.unknown += 1;
+  }
+  return totals;
+}
+
+async function publicStoredPreview(value: unknown) {
   if (!value || typeof value !== "object") return null;
   const preview = value as Record<string, unknown>;
   if (!preview.startPath && preview.viewKind !== "scanning") return null;
   const scanning = preview.viewKind === "scanning";
-  const discovery = scanning ? null : discoveryPages(preview.games, preview.observations, preview.unclassified, confirmedKeysFrom(preview), correctionsFrom(preview), catalogTotalsFrom(preview));
+  const rows = scanning ? null : await snapshotGameRows(preview);
+  const totals = rows?.length ? totalsFromRows(rows) : catalogTotalsFrom(preview);
+  const discovery = scanning ? null : discoveryPages(rows || preview.games, preview.observations, preview.unclassified, confirmedKeysFrom(preview), correctionsFrom(preview), totals);
   return {
     startPath: String(preview.startPath || ""),
     needsHuman: scanning ? false : Boolean(preview.needsHuman),
     notice: scanning ? "" : String(preview.notice || ""),
-    discovered: scanning ? 0 : Number(preview.discovered || 0),
-    counts: scanning ? { open: 0, maintenance: 0, closed: 0, unknown: 0 } : preview.counts,
+    discovered: scanning ? 0 : totals?.discovered || Number(preview.discovered || 0),
+    counts: scanning ? { open: 0, maintenance: 0, closed: 0, unknown: 0, total: 0 } : totals ? { open: totals.open, maintenance: totals.maintenance, closed: totals.closed, unknown: totals.unknown, total: totals.discovered } : preview.counts,
     diagnostics: scanning ? null : preview.diagnostics,
     ruleLabel: String(preview.ruleLabel || "未经验证"),
     ruleConfirmed: Boolean(preview.ruleConfirmed),
@@ -965,21 +988,11 @@ export async function createGameCheck(user: AppUser, input: unknown) {
   }
   const preview = storedPreview(grant.preview);
   if (!preview || preview.startPath !== startPath) throw new ApiError(400, "请先预览当前目录页面，确认游戏清单后再开始");
-  if (preview.viewKind === "failed" || preview.viewKind === "failed-old") throw new ApiError(400, "本次预览失败，不能用旧快照开始检查");
-  const snapshotId = String(body.snapshotId || "");
-  if (!snapshotId || snapshotId !== preview.snapshotId) throw new ApiError(400, SNAPSHOT_CONFIRM_MESSAGE);
-  const bound = await verifyBoundSnapshot({
-    snapshotId,
-    projectId: grant.projectId,
-    environmentId: grant.environmentId,
-    grantId: grant.id,
-    startPath,
-    casino: isCasinoCatalogPath(startPath),
-  });
-  if (!bound.ok) throw new ApiError(400, bound.message);
+  if (preview.viewKind === "failed" || preview.viewKind === "failed-old") throw new ApiError(400, "这次预览失败，请重新预览目录后再开始");
+  const snapshotId = String(preview.snapshotId || "");
   if (preview.needsHuman) throw new ApiError(400, preview.notice || "目录页需要人工处理，不能开始检查");
-  const integrity = bound.integrity;
-  if (integrity && !integrity.complete) throw new ApiError(400, integrity.label);
+  const integrity = previewIntegrity(grant.preview);
+  if (integrity && integrity.complete === false) throw new ApiError(400, integrity.label || "目录不完整，不能开始全量检查。");
   if (preview.discovered === 0) {
     throw new ApiError(400, `目录解析失败，未发现入口。${preview.diagnostics?.reason || preview.notice || "请确认页面和解析规则。"}`);
   }
@@ -1161,18 +1174,7 @@ export async function processGameCheck(taskId: string) {
   const rule = await activeObservedCriteria(task.projectId, task.environmentId);
   const target = await prisma.allowedBaseUrl.findUnique({ where: { baseUrl: gate.baseUrl } });
   const gapMs = gate.kind === "SANDBOX" ? Math.max(GAME_CHECK_LIMITS.sandboxGapMs, target?.minIntervalMs || 0) : Math.max(0, target?.minIntervalMs || 0);
-  const bound = await verifyBoundSnapshot({
-    snapshotId: snapshotIdFrom(task.catalog),
-    projectId: task.projectId,
-    environmentId: task.environmentId,
-    grantId: task.grantId,
-    startPath: task.startPath,
-    casino: isCasinoCatalogPath(task.startPath),
-  });
-  if (!bound.ok) {
-    await finishOwnedTask(taskId, "FAILED", "NONE", bound.message);
-    return;
-  }
+  const catalogPath = await resolveCheckCatalogPath(task);
   const checkpoint = checkpointFrom(task.catalog);
   const patrol = readStoredPatrol(task.catalog);
   const priorItems = await prisma.gameCheckItem.findMany({ where: { taskId }, select: { gameKey: true, name: true, checkStatus: true } });
@@ -1198,7 +1200,7 @@ export async function processGameCheck(taskId: string) {
       priorAttempts: checkpoint.attemptedLaunches,
       gapMs,
       taskId,
-      catalogPath: bound.catalogPath,
+      catalogPath,
       shouldCancel: async () => Boolean((await prisma.gameCheckTask.findUnique({ where: { id: taskId }, select: { cancelRequested: true } }))?.cancelRequested),
       onItem: (item) => persistGameItem(taskId, item),
       grantExpired: async () => {
@@ -1275,6 +1277,7 @@ export async function processGameCheck(taskId: string) {
         errorMessage: held ? (redactText(outcome.errorMessage).slice(0, 300) || "巡检已暂停") : resume ? null : stalled ? "本批没有新的检查进度，已停止" : outcome.catalogEmpty ? "目录解析失败，未发现游戏入口" : (redactText(outcome.errorMessage).slice(0, 300) || null),
         catalog: {
           ...outcome.catalog,
+          ...keptCatalogIdentity(task),
           notice: `${outcome.catalog.notice}${resumeNote}`,
           source: SOURCE,
           limit: task.maxGames,
@@ -1594,6 +1597,39 @@ async function requireLive(grantId: string) {
 function snapshotIdFrom(value: unknown) {
   if (!value || typeof value !== "object" || !("snapshotId" in value)) return "";
   return String((value as { snapshotId?: string }).snapshotId || "");
+}
+
+function previewIntegrity(value: unknown): { complete?: boolean; label?: string } | null {
+  if (!value || typeof value !== "object" || !("integrity" in value)) return null;
+  const integrity = (value as { integrity?: unknown }).integrity;
+  if (!integrity || typeof integrity !== "object") return null;
+  return integrity as { complete?: boolean; label?: string };
+}
+
+async function resolveCheckCatalogPath(task: { environmentId: string; catalog: unknown; grant: { preview: unknown } }) {
+  const preview = task.grant.preview && typeof task.grant.preview === "object" ? task.grant.preview as Record<string, unknown> : {};
+  const snapshotId = snapshotIdFrom(task.catalog) || snapshotIdFrom(preview);
+  if (!snapshotId) return "";
+  try {
+    const file = catalogSnapshotFile(task.environmentId, snapshotId);
+    return await loadGameCatalog(file) ? file : "";
+  } catch {
+    return "";
+  }
+}
+
+function keptCatalogIdentity(task: { projectId: string; environmentId: string; grantId: string; startPath: string; catalog: unknown; grant: { preview: unknown } }) {
+  const catalog = task.catalog && typeof task.catalog === "object" ? task.catalog as Record<string, unknown> : {};
+  const preview = task.grant.preview && typeof task.grant.preview === "object" ? task.grant.preview as Record<string, unknown> : {};
+  return {
+    snapshotId: snapshotIdFrom(catalog) || snapshotIdFrom(preview),
+    version: catalog.version ?? preview.version ?? 0,
+    projectId: task.projectId,
+    environmentId: task.environmentId,
+    grantId: task.grantId,
+    startPath: task.startPath,
+    integrity: catalog.integrity ?? preview.integrity ?? null,
+  };
 }
 
 function storedPreview(value: unknown) {

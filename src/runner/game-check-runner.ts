@@ -1,7 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { artifactDir } from "@/lib/config";
-import { assessLaunchSignals, canLaunchGame, capWait, cardFromGameLink, catalogAdvance, catalogCoverage, catalogFailureReason, decideHref, formatCatalogAmount, formatCheckEvidence, gameCheckLimits, GAME_CHECK_LIMITS, interpretRecordedCards, isAllowedGameHost, judgeEntry, observationFromUrl, parseCatalogProgress, pendingHostObservation, sampleCardsPerVendor, selectCatalogLinks, skipReason, countCards, unclassifiedCards, type CatalogStatus, type CheckEvidence, type GameCard, type ObservedRequest, type RawGameCard, type RequestPhase, type SurfaceCard } from "@/lib/game-catalog";
+import { assessLaunchSignals, canLaunchGame, capWait, cardFromGameLink, catalogAdvance, catalogCoverage, catalogFailureReason, decideHref, formatCatalogAmount, formatCheckEvidence, gameCheckLimits, GAME_CHECK_LIMITS, interpretRecordedCards, isAllowedGameHost, judgeEntry, listedCatalogStatus, observationFromUrl, parseCatalogProgress, pendingHostObservation, sampleCardsPerVendor, selectCatalogLinks, skipReason, countCards, unclassifiedCards, type CatalogStatus, type CheckEvidence, type GameCard, type ObservedRequest, type RawGameCard, type RequestPhase, type SurfaceCard } from "@/lib/game-catalog";
 import { nextFrameEvents, observeGame, type FrameMarks } from "@/lib/observe-log";
 import { loadGameCatalog } from "@/lib/game-list-sync";
 import { buildApiGameCatalog, isCasinoCatalogPath } from "@/runner/api-catalog";
@@ -133,32 +133,27 @@ export async function runGameCheck(input: {
   const observations: ObservedRequest[] = [];
   const stopWatch = watchRequests(input.page, input.origin, input.startPath, observations, gameCheckLimits().maxRecorded, "页面加载");
   let stored: Awaited<ReturnType<typeof loadGameCatalog>> = null;
-  if (isCasinoCatalogPath(input.startPath)) {
-    if (!input.catalogPath) {
-      stopWatch();
-      return pack("FAILED", "NONE", "没有绑定目录快照，没有读取其他目录", [], [], "没有绑定目录快照，没有读取其他目录", emptyDiagnostics(input.startPath, input.cardSelector, "没有绑定目录快照"), true, observations);
-    }
+  if (isCasinoCatalogPath(input.startPath) && input.catalogPath) {
     stored = await loadGameCatalog(input.catalogPath);
-    if (!stored) {
-      stopWatch();
-      return pack("FAILED", "NONE", "确认的目录快照不存在，没有改读其他目录", [], [], "确认的目录快照不存在，没有改读其他目录", emptyDiagnostics(input.startPath, input.cardSelector, "确认的目录快照不存在"), true, observations);
-    }
   }
   let read: { cards: GameCard[]; notice: string; needsHuman: boolean; stopKind: GameCheckStopName; diagnostics: CatalogDiagnostics; externalHosts: string[] };
   if (stored && stored.games.length > 0) {
     stopWatch();
     const notice = `检查清单来自 games.json，未重新扫描目录。${stored.notice || ""}`;
     read = {
-      cards: stored.games.map((game) => ({
-        gameKey: game.gameId,
-        name: game.name,
-        vendor: game.providerCode,
-        statusText: game.maintenanceVisible ? "维护中" : "未标注",
-        href: game.entryPath,
-        foundVia: "接口清单",
-        recognition: `出现在 ${game.foundInCategories.join("、") || "未分类"}。status=${game.status || "空"}，provider_status=${game.providerStatus || "空"}。取值未解释为维护。`,
-        catalogStatus: game.maintenanceVisible ? "MAINTENANCE" as const : "UNKNOWN" as const,
-      })),
+      cards: stored.games.map((game) => {
+        const status = listedCatalogStatus(game);
+        return {
+          gameKey: game.gameId,
+          name: game.name,
+          vendor: game.providerCode,
+          statusText: status.statusText,
+          href: game.entryPath,
+          foundVia: "接口清单" as const,
+          recognition: `出现在 ${game.foundInCategories.join("、") || "未分类"}。status=${game.status || "空"}，provider_status=${game.providerStatus || "空"}。`,
+          catalogStatus: status.catalogStatus,
+        };
+      }),
       notice,
       needsHuman: false,
       stopKind: "NONE",

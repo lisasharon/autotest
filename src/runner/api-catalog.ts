@@ -1,4 +1,4 @@
-import { classifyCatalogStatus, gameCheckLimits, observationFromUrl, parseCatalogProgress, type GameCard, type ObservedRequest, type SurfaceCard } from "@/lib/game-catalog";
+import { gameCheckLimits, listedCatalogStatus, observationFromUrl, parseCatalogProgress, type GameCard, type ObservedRequest, type SurfaceCard } from "@/lib/game-catalog";
 import {
   accumulatePages,
   catalogSourceDiff,
@@ -524,16 +524,16 @@ async function waitForLobby(pending: Set<Promise<void>>, ready: () => boolean, t
 }
 
 function toCard(game: CatalogGame): GameCard {
-  const labeled = game.maintenanceVisible ? "维护中" : /维护中|关闭|停用|不可用|已关闭|已下线/.test(game.status) ? game.status : "";
+  const status = listedCatalogStatus(game);
   return {
     gameKey: game.gameId,
     name: game.name,
     vendor: game.providerCode,
-    statusText: labeled || "未标注",
+    statusText: status.statusText,
     href: game.entryPath,
     foundVia: "接口清单",
-    recognition: `出现在 ${game.foundInCategories.join("、") || "未分类"}。status=${game.status || "空"}，provider_status=${game.providerStatus || "空"}。取值未解释为维护。`,
-    catalogStatus: labeled ? classifyCatalogStatus(labeled) : "UNKNOWN",
+    recognition: `出现在 ${game.foundInCategories.join("、") || "未分类"}。status=${game.status || "空"}，provider_status=${game.providerStatus || "空"}。`,
+    catalogStatus: status.catalogStatus,
   };
 }
 

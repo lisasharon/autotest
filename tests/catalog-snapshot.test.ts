@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { describePreviewView } from "@/lib/catalog-snapshot-view";
 import { verifyBoundSnapshot, writeSnapshotMeta } from "@/lib/catalog-snapshot";
+import { listedCatalogStatus } from "@/lib/game-catalog";
 import { parseDiscoveryCommand, presentDiscovery } from "@/lib/game-discovery-view";
 import { catalogSnapshotFile } from "@/lib/game-list-sync";
 
@@ -73,13 +74,10 @@ describe("目录快照", () => {
     if (matched.ok) expect(matched.catalogPath.includes(`${path.sep}env-a${path.sep}`)).toBe(true);
   });
 
-  it("没有快照编号时说明在开始检查的弹窗里确认", async () => {
-    const missing = await verifyBoundSnapshot({ snapshotId: "", projectId: "project-a", environmentId: "env-a", grantId: "grant-a", startPath: "/casino", casino: false });
-    expect(missing.ok).toBe(false);
-    if (!missing.ok) {
-      expect(missing.message).toContain("开始抽查进入");
-      expect(missing.message).toContain("确认开始");
-    }
+  it("接口目录里没有维护标记的游戏算已开启", () => {
+    expect(listedCatalogStatus({ maintenanceVisible: false, status: "1" })).toEqual({ catalogStatus: "OPEN", statusText: "已开启" });
+    expect(listedCatalogStatus({ maintenanceVisible: true, status: "2" })).toEqual({ catalogStatus: "MAINTENANCE", statusText: "维护中" });
+    expect(listedCatalogStatus({ maintenanceVisible: false, status: "已关闭" })).toEqual({ catalogStatus: "CLOSED", statusText: "已关闭" });
   });
 
   it("发现游戏统计使用整份目录，不被清单条数截成 100", () => {

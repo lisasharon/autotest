@@ -139,6 +139,14 @@ export function classifyCatalogStatus(raw: string): CatalogStatus {
   return "UNKNOWN";
 }
 
+export function listedCatalogStatus(game: { maintenanceVisible?: boolean; status?: string }): { catalogStatus: CatalogStatus; statusText: string } {
+  if (game.maintenanceVisible) return { catalogStatus: "MAINTENANCE", statusText: "维护中" };
+  const text = String(game.status || "");
+  if (/维护中|维护/.test(text)) return { catalogStatus: "MAINTENANCE", statusText: "维护中" };
+  if (/关闭|停用|不可用|已下线/.test(text)) return { catalogStatus: "CLOSED", statusText: "已关闭" };
+  return { catalogStatus: "OPEN", statusText: "已开启" };
+}
+
 export function interpretCards(raw: RawGameCard[]): GameCard[] {
   return interpretRecordedCards(raw).cards;
 }

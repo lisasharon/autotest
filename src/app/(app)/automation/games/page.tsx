@@ -470,7 +470,7 @@ export default function GameChecksPage() {
   }
 
   async function start() {
-    if (!grant || grant.status !== "AUTHORIZED" || pending || !preview?.snapshotId || !previewView.asCurrent) return;
+    if (!grant || grant.status !== "AUTHORIZED" || pending || !previewView.asCurrent) return;
     setPending("start");
     setError("");
     try {
@@ -733,7 +733,7 @@ export default function GameChecksPage() {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-4" onMouseDown={(event) => { if (event.target === event.currentTarget && pending === "") setConfirming(false); }}>
           <section role="dialog" aria-modal="true" aria-labelledby="start-game-check" className="w-full max-w-md rounded-xl border border-[#e6e9f2] bg-white p-5 shadow-xl">
             <h2 id="start-game-check" className="text-lg font-semibold text-slate-900">按厂商抽查进入</h2>
-            <p className="mt-2 text-sm text-slate-600">使用刚才授权的同一个浏览器，并绑定这次确认的目录快照{preview?.snapshotId ? ` ${preview.snapshotId.slice(0, 8)}` : ""}{preview?.version ? `，版本 ${preview.version}` : ""}{preview?.finishedAt ? `，${new Date(preview.finishedAt).toLocaleString()}` : ""}。每个厂商随机抽取下面填写的数量，点击页面上的游戏卡片进入游戏。这一步不是预览目录。不会用地址跳进游戏，也不会下注、旋转、购买、存款、提款或领取。</p>
+            <p className="mt-2 text-sm text-slate-600">使用刚才授权的同一个浏览器。每个厂商随机抽取下面填写的数量，点击页面上的游戏卡片进入游戏。这一步不是预览目录。不会用地址跳进游戏，也不会下注、旋转、购买、存款、提款或领取。</p>
             <div className="mt-4 grid gap-3">
               <Field label="每个厂商抽查数量">
                 <TextInput type="number" min={1} max={100} value={perVendor} onChange={(event) => setPerVendor(event.target.value)} />
