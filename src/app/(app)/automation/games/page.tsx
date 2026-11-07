@@ -84,7 +84,9 @@ export default function GameChecksPage() {
   const [recheckFailed, setRecheckFailed] = useState(restored?.recheckFailed === true);
   const [skipPassed, setSkipPassed] = useState(restored ? restored.skipPassed : true);
   const [teaching, setTeaching] = useState<GameTeachingView>(restored?.teaching || "idle");
-  const [tab, setTab] = useState<GamePageTab>(restored?.tab || "check");
+  // Landing on this page should show a concise overview; the complete inventory
+  // is available only after opening the dedicated catalog tab.
+  const [tab, setTab] = useState<GamePageTab>("overview");
   const [gameQuery, setGameQuery] = useState<GameListQuery>(restored?.gameQuery || { page: 1, pageSize: 10, q: "", status: "" });
   const [requestQuery, setRequestQuery] = useState<RequestListQuery>(restored?.requestQuery || { page: 1, pageSize: 10, purpose: "", includeStatic: false, includeSensitive: false, includeMarketing: false, method: "", statusCode: "", host: "", path: "", originClass: "" });
   const [copyNote, setCopyNote] = useState("");
@@ -167,7 +169,7 @@ export default function GameChecksPage() {
 
   useEffect(() => {
     const tabName = new URLSearchParams(window.location.search).get("tab");
-    if (tabName === "check" || tabName === "catalog" || tabName === "rules" || tabName === "history") setTab(tabName);
+    if (tabName === "overview" || tabName === "check" || tabName === "catalog" || tabName === "rules") setTab(tabName);
   }, []);
 
   useEffect(() => {
@@ -624,12 +626,79 @@ export default function GameChecksPage() {
             {environment ? <p className={`md:col-span-3 text-sm ${environment.runnable ? "text-emerald-700" : "text-amber-700"}`}>{environment.runnable ? (environment.demo ? "本地 Mock，可以验证流程。" : "沙箱环境已启用。点击登录后才会打开浏览器。") : environment.reason}</p> : null}
           </section>
           <div className="flex flex-wrap gap-2 border-b border-[#e6e9f2]">
-            {(["check", "catalog", "rules", "history"] as const).map((item) => (
+            {(["overview", "check", "catalog", "rules"] as const).map((item) => (
               <button key={item} type="button" className={`border-b-2 px-3 py-2 text-sm ${tab === item ? "border-[#0e6b4f] font-medium text-slate-900" : "border-transparent text-slate-500"}`} onClick={() => setTab(item)}>
-                {item === "check" ? "检查" : item === "catalog" ? "游戏目录" : item === "rules" ? "示教与规则" : "历史任务"}
+                {item === "overview" ? "总览" : item === "check" ? "检查设置" : item === "catalog" ? "游戏目录" : "示教与规则"}
               </button>
             ))}
           </div>
+          {tab === "overview" ? (
+            <div className="space-y-4">
+              <section className="rounded-xl border border-[#e6e9f2] bg-white p-4">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h2 className="font-semibold text-slate-900">目录与检查概况</h2>
+                    <p className="mt-1 text-sm text-slate-600">全量游戏清单保留在“游戏目录”中；这里仅展示摘要，执行报告只列本次实际检查的游戏。</p>
+                  </div>
+                  <Button type="button" variant="secondary" onClick={() => setTab("catalog")}>查看游戏目录</Button>
+                </div>
+                {preview ? (
+                  <>
+                    <p className={`mt-3 text-sm ${previewView.asCurrent ? "text-emerald-700" : "text-amber-800"}`}>
+                      {previewView.label || "已有目录快照"}{preview.scannedAt ? ` · 扫描于 ${new Date(preview.scannedAt).toLocaleString()}` : ""}
+                      {previewView.kind === "failed-old" && preview.failureNote ? ` · 本次失败：${preview.failureNote}` : ""}
+                    </p>
+                    <div className="mt-3 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                      {[
+                        { label: "目录总数", value: preview.discovered, tone: "text-slate-900" },
+                        { label: "待验证候选", value: preview.counts.open + preview.counts.unknown, tone: "text-indigo-700" },
+                        { label: "维护中", value: preview.counts.maintenance, tone: "text-amber-700" },
+                        { label: "已关闭", value: preview.counts.closed, tone: "text-slate-600" },
+                      ].map((metric) => (
+                        <div key={metric.label} className="rounded-lg bg-[#f6f7fb] px-4 py-3">
+                          <p className="text-xs text-slate-500">{metric.label}</p>
+                          <p className={`mt-1 text-2xl font-semibold ${metric.tone}`}>{metric.value.toLocaleString()}</p>
+                        </div>
+                      ))}
+                    </div>
+                    {preview.integrity ? <p className={`mt-3 text-sm ${preview.integrity.complete ? "text-slate-600" : "text-amber-800"}`}>目录完整性：{preview.integrity.label}</p> : null}
+                    <ShelfScanNote shelves={preview.shelves} />
+                    <p className="mt-2 text-xs text-slate-500">“待验证候选”表示页面没有维护/关闭标记，不代表已经进入或检查成功。</p>
+                  </>
+                ) : (
+                  <div className="mt-4 rounded-lg bg-[#f6f7fb] p-4">
+                    <p className="text-sm text-slate-700">当前没有可展示的目录快照。</p>
+                    <p className="mt-1 text-sm text-slate-500">选择项目和环境后登录授权，再预览目录；预览成功后摘要会显示在这里。</p>
+                    <Button className="mt-3" type="button" onClick={() => setTab("check")}>前往授权与预览</Button>
+                  </div>
+                )}
+              </section>
+              <section className="rounded-xl border border-[#e6e9f2] bg-white p-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="font-semibold text-slate-900">最近检查任务</h2>
+                    <p className="mt-1 text-sm text-slate-500">任务报告只包含该次计划和实际检查结果，不重复展开整个目录。</p>
+                  </div>
+                </div>
+                {catalog.recent?.length ? (
+                  <div className="mt-3 divide-y divide-slate-100">
+                    {catalog.recent.slice(0, 5).map((task) => (
+                      <div key={task.id} className="flex flex-wrap items-center justify-between gap-2 py-3 text-sm">
+                        <div className="min-w-0">
+                          <p className="font-medium text-slate-800">{task.environment.name} · {task.startPath}</p>
+                          <p className="mt-1 text-xs text-slate-500">{new Date(task.createdAt).toLocaleString()}</p>
+                        </div>
+                        <div className="flex items-center gap-3">
+                          <Badge value={task.status}>{gameTaskStatusLabel[task.status as keyof typeof gameTaskStatusLabel] || task.status}</Badge>
+                          <Link className="text-[#4f46e5] hover:underline" href={`/automation/games/${task.id}`}>查看本次报告</Link>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : <p className="mt-3 rounded-lg bg-[#f6f7fb] p-4 text-sm text-slate-500">还没有检查任务。完成目录预览和规则确认后，可以在“检查设置”发起一次抽查。</p>}
+              </section>
+            </div>
+          ) : null}
           {tab === "check" ? (
             <section className="space-y-3 rounded-xl border border-[#e6e9f2] bg-white p-4 text-sm">
               <details>
@@ -649,7 +718,6 @@ export default function GameChecksPage() {
                   ))}
                 </div>
               ) : <p className="text-xs text-slate-500">可以开始检查。维护中和关闭的游戏只记录并跳过。</p>}
-              <ShelfScanNote shelves={preview?.shelves} />
               <details>
                 <summary className="cursor-pointer text-sm font-medium text-slate-900">诊断详情</summary>
                 <div className="mt-2 space-y-2 text-xs text-slate-700">
@@ -693,22 +761,6 @@ export default function GameChecksPage() {
               onFinish={() => void finishTeaching()}
               onRecord={(note) => void recordTeachingState(note)}
             />
-          ) : null}
-          {tab === "history" ? (
-            <section className="rounded-xl border border-[#e6e9f2] bg-white p-4 text-sm">
-              <h2 className="font-medium text-slate-900">历史任务</h2>
-              {catalog.recent?.length ? (
-                <ul className="mt-3 space-y-2">
-                  {catalog.recent.map((task) => (
-                    <li key={task.id} className="flex flex-wrap items-center gap-2">
-                      <Link className="text-[#4f46e5]" href={`/automation/games/${task.id}`}>{task.environment.name} · {task.startPath}</Link>
-                      <Badge value={task.status}>{gameTaskStatusLabel[task.status as keyof typeof gameTaskStatusLabel] || task.status}</Badge>
-                      <span className="text-xs text-slate-500">{new Date(task.createdAt).toLocaleString()}</span>
-                    </li>
-                  ))}
-                </ul>
-              ) : <p className="mt-2 text-sm text-slate-500">还没有检查任务。</p>}
-            </section>
           ) : null}
           {tab === "catalog" ? (
             pollFailed || previewView.kind === "scanning" || previewView.kind === "failed" ? (

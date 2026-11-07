@@ -1,6 +1,6 @@
 export const GAME_PAGE_STATE_KEY = "autotest-game-check-page";
 
-export type GamePageTab = "check" | "catalog" | "rules" | "history";
+export type GamePageTab = "overview" | "check" | "catalog" | "rules";
 export type GameTeachingView = "idle" | "observing" | "finished";
 
 export type GameListQuery = { page: number; pageSize: number; q: string; status: string };
@@ -48,7 +48,7 @@ export function emptyGamePageState(): GamePageState {
     projectId: "",
     environmentId: "",
     startPath: "/casino",
-    tab: "check",
+    tab: "overview",
     perVendor: "10",
     launchTimeoutSec: "60",
     recheckFailed: false,
@@ -75,7 +75,7 @@ export function parseGamePageState(raw: string | null): GamePageState | null {
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as Partial<GamePageState>;
-    const tab = parsed.tab === "catalog" || parsed.tab === "rules" || parsed.tab === "history" || parsed.tab === "check" ? parsed.tab : "check";
+    const tab = parsed.tab === "overview" || parsed.tab === "catalog" || parsed.tab === "rules" || parsed.tab === "check" ? parsed.tab : "overview";
     const teaching = parsed.teaching === "observing" || parsed.teaching === "finished" || parsed.teaching === "idle" ? parsed.teaching : "idle";
     const games = parsed.gameQuery && typeof parsed.gameQuery === "object" ? parsed.gameQuery : defaultGameListQuery();
     const requests = parsed.requestQuery && typeof parsed.requestQuery === "object" ? parsed.requestQuery : defaultRequestListQuery();
