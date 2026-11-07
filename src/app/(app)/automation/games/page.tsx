@@ -8,6 +8,7 @@ import { PageFrame } from "@/components/page-frame";
 import { Alert, Badge, Button, Field, Menu, Select, TextInput } from "@/components/ui";
 import { api } from "@/lib/client";
 import { catalogStatusLabel, gameTaskStatusLabel } from "@/lib/labels";
+import { describePreviewView } from "@/lib/catalog-snapshot-view";
 import { collectStartBlockers, teachingUiPhase, type TeachingPhase, type TeachingRecordView } from "@/lib/game-rule-state";
 import { readGamePageState, writeGamePageState, type GameListQuery, type GamePageTab, type GameTeachingView, type RequestListQuery } from "@/lib/game-page-state";
 
@@ -35,7 +36,7 @@ type GameRow = { name: string; gameKey: string; vendor: string; statusText: stri
 type Diagnostic = { pagePath: string; selector: string; anchorCount: number; matched: number; samples: Array<{ tag: string; text: string; path: string }>; reason: string };
 type Observation = { method: string; path: string; queryNames: string[]; status: number; contentType: string; review: string };
 type Integrity = { complete: boolean; label: string; expectedTotal: number | null; receivedPages: number; expectedPages: number | null; missingPages: number[]; collected: number; unique: number; investigations: Array<{ providerCode: string; totalRecord: number | null; lobbyGameCounts: number | null; pageGameCounts: number | null; note: string }> };
-type Preview = { needsHuman: boolean; notice: string; discovered: number; counts: Counts; diagnostics: Diagnostic; ruleLabel: string; ruleConfirmed?: boolean; scannedAt?: string; games: GameRow[]; observations?: Observation[]; catalogSource?: string; warning?: string; discovery?: DiscoveryInitial; integrity?: Integrity | null };
+type Preview = { startPath?: string; needsHuman: boolean; notice: string; discovered: number; counts: Counts; diagnostics: Diagnostic | null; ruleLabel: string; ruleConfirmed?: boolean; scannedAt?: string; games: GameRow[]; observations?: Observation[]; catalogSource?: string; warning?: string; discovery?: DiscoveryInitial | null; integrity?: Integrity | null; snapshotId?: string; version?: number; startedAt?: string; finishedAt?: string; snapshotSource?: string; viewKind?: string; failureNote?: string; failureAt?: string; grantId?: string };
 type ConfirmedRule = { version: number; label: string; vendor: string; gameType: string; sampleName: string; confirmedAt: string; confirmedBy: string; requireCanvas: boolean; requireTitle: boolean; successText?: string; failureText?: string; locator?: string; locatorSource?: string; timeoutMs?: string };
 type TeachingState = { phase: TeachingPhase; label: string; reason: string; blocker: string; records: TeachingRecordView[]; rule: ConfirmedRule | null };
 
@@ -70,6 +71,8 @@ export default function GameChecksPage() {
   const [gameQuery, setGameQuery] = useState<GameListQuery>(restored?.gameQuery || { page: 1, pageSize: 10, q: "", status: "" });
   const [requestQuery, setRequestQuery] = useState<RequestListQuery>(restored?.requestQuery || { page: 1, pageSize: 10, purpose: "", includeStatic: false, includeSensitive: false, includeMarketing: false, method: "", statusCode: "", host: "", path: "", originClass: "" });
   const [copyNote, setCopyNote] = useState("");
+  const [pollFailed, setPollFailed] = useState(false);
+  const holdAuthRef = useRef(false);
 
   useEffect(() => {
     let ignore = false;
@@ -97,9 +100,11 @@ export default function GameChecksPage() {
     }
     let ignore = false;
     async function load() {
+      if (holdAuthRef.current) return;
       try {
         const data = await api<{ item: Grant | null; session: BrowserSession; preview: (Preview & { startPath?: string }) | null }>(`/api/automation/games/login?projectId=${projectId}&environmentId=${environmentId}`);
-        if (ignore) return;
+        if (ignore || holdAuthRef.current) return;
+        setPollFailed(false);
         setSession(data.session);
         setGrant(data.item);
         setPreview((current) => {
@@ -107,8 +112,8 @@ export default function GameChecksPage() {
           if (data.preview.startPath && data.preview.startPath !== startPathRef.current) return current;
           return data.preview;
         });
-      } catch (err) {
-        if (!ignore) setError(err instanceof Error ? err.message : "会话状态没有读到");
+      } catch {
+        if (!ignore) setPollFailed(true);
       }
     }
     void load();
@@ -155,9 +160,11 @@ export default function GameChecksPage() {
 
   async function openLogin() {
     if (!environment?.runnable || pending) return;
+    holdAuthRef.current = false;
     setPending("login");
     setError("");
     setPreview(null);
+    setPollFailed(false);
     try {
       const data = await api<{ item: Grant; message: string }>("/api/automation/games/login", {
         method: "POST",
@@ -243,14 +250,35 @@ export default function GameChecksPage() {
     }
   }
 
+  function forgetScope(holdAuth: boolean) {
+    holdAuthRef.current = holdAuth;
+    setPreview(null);
+    setStartedId("");
+    setGrant(null);
+    setSession(null);
+    setRecheckFailed(false);
+    setSkipPassed(true);
+    setConfirming(false);
+    setPollFailed(false);
+    setLoginMessage("");
+  }
+
   async function loadPreview() {
     if (!grant || grant.status !== "AUTHORIZED" || pending) return;
+    const previous = preview;
     setPending("preview");
     setError("");
     try {
       setPreview(await api<Preview>("/api/automation/games/preview", { method: "POST", body: JSON.stringify({ grantId: grant.id, startPath }) }));
     } catch (err) {
-      setError(err instanceof Error ? err.message : "预览失败");
+      const message = err instanceof Error ? err.message : "预览失败";
+      if (previous?.snapshotId && previous.viewKind !== "failed") {
+        setPreview({ ...previous, viewKind: "failed-old", failureNote: "本次预览失败，以下为旧快照", failureAt: new Date().toISOString() });
+        setError(`${message}。本次预览失败，以下为旧快照。`);
+      } else {
+        setPreview(previous?.viewKind === "failed-old" ? previous : null);
+        setError(message || "扫描失败");
+      }
     } finally {
       setPending("");
     }
@@ -394,12 +422,24 @@ export default function GameChecksPage() {
     grant: session?.grant || "",
     connection: session?.connection || "",
   });
+  const previewView = describePreviewView({
+    pollFailed,
+    scanning: pending === "preview" || preview?.viewKind === "scanning",
+    failed: preview?.viewKind === "failed" || preview?.viewKind === "failed-old",
+    hasReady: Boolean(preview?.snapshotId) && preview?.viewKind !== "failed",
+    pathMatches: !preview?.startPath || preview.startPath === startPath,
+    sessionGrant: session?.grant || grant?.status || "",
+    connection: session?.connection || "",
+    browserClosed: Boolean(session?.browserClosed) || session?.process === "exited",
+    sameGrant: !preview?.grantId || preview.grantId === grant?.id,
+  });
+  const showPreview = Boolean(preview) && previewView.kind !== "reconnecting" && previewView.kind !== "scanning" && previewView.kind !== "none" && previewView.kind !== "failed";
   const blockers = collectStartBlockers({
     environmentId,
     runnable: Boolean(environment?.runnable),
     runnableReason: environment?.reason,
     grantStatus: session?.grant === "EXPIRED" || session?.grant === "REVOKED" ? session.grant : grant?.status,
-    hasPreview: Boolean(preview),
+    hasPreview: showPreview,
     needsHuman: preview?.needsHuman,
     catalogNotice: preview?.notice,
     discovered: preview?.discovered,
@@ -408,9 +448,10 @@ export default function GameChecksPage() {
     phase: shownPhase,
     draftReason: ruleState.reason,
     pending: pending !== "",
-    connection: session?.connection,
+    connection: pollFailed ? "reconnecting" : session?.connection,
     catalogReady: preview?.integrity ? preview.integrity.complete : true,
     catalogLabel: preview?.integrity?.label,
+    snapshotCurrent: previewView.asCurrent,
   });
 
   async function correctCard(gameKey: string, name: string) {
@@ -429,7 +470,7 @@ export default function GameChecksPage() {
   }
 
   async function start() {
-    if (!grant || grant.status !== "AUTHORIZED" || pending) return;
+    if (!grant || grant.status !== "AUTHORIZED" || pending || !preview?.snapshotId || !previewView.asCurrent) return;
     setPending("start");
     setError("");
     try {
@@ -438,6 +479,7 @@ export default function GameChecksPage() {
         body: JSON.stringify({
           grantId: grant.id,
           startPath,
+          snapshotId: preview?.snapshotId || "",
           perVendor: Math.max(1, Math.min(100, Number(perVendor) || 10)),
           launchTimeoutSec: Number(launchTimeoutSec) || 60,
           recheckFailed,
@@ -455,7 +497,7 @@ export default function GameChecksPage() {
 
   const authCode = session?.grant === "EXPIRED" || session?.grant === "REVOKED" ? session.grant : grant?.status || (session && session.grant !== "NONE" ? session.grant : "");
   const authText = session?.loginWaitTimedOut ? "登录等待超时" : authCode === "AUTHORIZED" ? "已授权" : authCode === "PENDING" ? "待确认" : authCode === "EXPIRED" ? "授权时间已到" : authCode === "REVOKED" ? "已撤销" : "未授权";
-  const catalogStale = grant?.status === "AUTHORIZED" && (!preview || preview.integrity?.complete === false);
+  const catalogStale = !pollFailed && grant?.status === "AUTHORIZED" && (!preview || preview.integrity?.complete === false);
   const primary = !environment?.runnable ? null
     : !grant || authCode === "" ? { label: pending === "login" ? "正在打开…" : "登录并授权", run: () => void openLogin() }
     : grant.status === "PENDING" ? { label: pending === "authorize" ? "正在保存…" : "登录完成，授权本次检查", run: () => void authorize() }
@@ -520,11 +562,11 @@ export default function GameChecksPage() {
                 <div>
                   <dt className="text-xs text-slate-500">授权状态</dt>
                   <dd className="mt-1 flex flex-wrap items-center gap-2">
-                    <Badge value={authCode || "UNKNOWN"}>{authText}</Badge>
-                    {session?.boundTaskId ? <span className="text-xs text-slate-500">检查进行中，授权会顺延</span> : session?.remainingMs != null ? <span className="text-xs text-slate-500">未操作剩余 {Math.ceil(session.remainingMs / 60000)} 分钟</span> : null}
+                    <Badge value={pollFailed ? "UNKNOWN" : authCode || "UNKNOWN"}>{pollFailed ? "状态未知/正在重连" : authText}</Badge>
+                    {pollFailed ? null : session?.boundTaskId ? <span className="text-xs text-slate-500">检查进行中，授权会顺延</span> : session?.remainingMs != null ? <span className="text-xs text-slate-500">未操作剩余 {Math.ceil(session.remainingMs / 60000)} 分钟</span> : null}
                   </dd>
                 </div>
-                <div><dt className="text-xs text-slate-500">目录</dt><dd>{preview ? `${preview.discovered} 个${preview.scannedAt ? ` · ${new Date(preview.scannedAt).toLocaleString()}` : ""}${preview.integrity && !preview.integrity.complete ? " · 不完整" : ""}` : "尚未扫描"}</dd></div>
+                <div><dt className="text-xs text-slate-500">目录</dt><dd>{pollFailed ? "状态未知/正在重连" : previewView.label || (preview ? `${preview.discovered} 个` : "尚未扫描")}</dd></div>
                 <div><dt className="text-xs text-slate-500">规则版本</dt><dd>{ruleState.rule ? `v${ruleState.rule.version}` : "未确认"}</dd></div>
               </dl>
               <div className="flex flex-wrap items-center justify-end gap-2">
@@ -535,18 +577,19 @@ export default function GameChecksPage() {
                 <Menu label="更多" items={moreItems} />
               </div>
             </div>
-            {startedId ? <p className="mt-3 text-sm text-slate-700">授权浏览器正在按厂商点击游戏卡片。进度和结果在 <Link href={`/automation/games/${startedId}`} className="text-[#4f46e5] underline">抽查报告</Link>。</p> : null}
+            {startedId && !pollFailed ? <p className="mt-3 text-sm text-slate-700">授权浏览器正在按厂商点击游戏卡片。进度和结果在 <Link href={`/automation/games/${startedId}`} className="text-[#4f46e5] underline">抽查报告</Link>。</p> : null}
+            {previewView.label ? <p className="mt-3 text-sm text-slate-700">{previewView.label}{previewView.kind !== "reconnecting" && previewView.kind !== "scanning" && preview?.finishedAt ? ` · ${new Date(preview.finishedAt).toLocaleString()}` : ""}{previewView.kind !== "reconnecting" && previewView.kind !== "scanning" && preview?.version ? ` · 版本 ${preview.version}` : ""}{previewView.kind !== "reconnecting" && previewView.kind !== "scanning" && preview?.snapshotSource ? ` · 来源 ${preview.snapshotSource}` : ""}</p> : null}
             {loginMessage ? <p className="mt-3 text-sm text-slate-700">{loginMessage}</p> : null}
             {session?.browserNote && session.browserNote !== loginMessage ? <p className="mt-3 text-sm text-amber-800">{session.browserNote}</p> : null}
           </section>
           <section className="grid gap-3 rounded-xl border border-[#e6e9f2] bg-white p-4 md:grid-cols-3">
             <Field label="项目">
-              <Select value={projectId} onChange={(event) => { setProjectId(event.target.value); setEnvironmentId(""); setGrant(null); setPreview(null); }}>
+              <Select value={projectId} onChange={(event) => { setProjectId(event.target.value); setEnvironmentId(""); forgetScope(false); }}>
                 {catalog.projects.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
               </Select>
             </Field>
             <Field label="环境">
-              <Select value={environmentId} onChange={(event) => { setEnvironmentId(event.target.value); setGrant(null); setPreview(null); }}>
+              <Select value={environmentId} onChange={(event) => { setEnvironmentId(event.target.value); forgetScope(false); }}>
                 <option value="">请选择</option>
                 {catalog.environments.filter((item) => item.project.id === projectId).map((item) => (
                   <option key={item.id} value={item.id}>{item.name} · {item.host}{item.runnable ? "" : " · 不可执行"}</option>
@@ -554,7 +597,7 @@ export default function GameChecksPage() {
               </Select>
             </Field>
             <Field label="目录页面">
-              <TextInput value={startPath} placeholder="/casino" onChange={(event) => { setStartPath(event.target.value); setPreview(null); }} />
+              <TextInput value={startPath} placeholder="/casino" onChange={(event) => { setStartPath(event.target.value); forgetScope(true); }} />
             </Field>
             {environment ? <p className={`md:col-span-3 text-sm ${environment.runnable ? "text-emerald-700" : "text-amber-700"}`}>{environment.runnable ? (environment.demo ? "本地 Mock，可以验证流程。" : "沙箱环境已启用。点击登录后才会打开浏览器。") : environment.reason}</p> : null}
           </section>
@@ -645,9 +688,12 @@ export default function GameChecksPage() {
             </section>
           ) : null}
           {tab === "catalog" ? (
-            preview ? (
+            pollFailed || previewView.kind === "scanning" || previewView.kind === "failed" ? (
+              <p className="rounded-xl border border-[#e6e9f2] bg-white p-4 text-sm text-slate-700">{previewView.label || "扫描失败"}</p>
+            ) : showPreview && preview ? (
               <div className="rounded-lg bg-[#f6f7fb] p-3 text-sm">
-                <p>{preview.ruleLabel} · 来源 {preview.catalogSource || "页面渲染"} · 目录发现 {preview.discovered} 个</p>
+                <p>{previewView.label}{preview.finishedAt ? ` · ${new Date(preview.finishedAt).toLocaleString()}` : ""} · 版本 {preview.version || "无"} · 来源 {preview.snapshotSource || preview.catalogSource || "页面渲染"} · 目录发现 {preview.discovered} 个</p>
+                {previewView.kind === "failed-old" ? <p className="mt-1 text-amber-800">本次预览失败，以下为旧快照{preview.finishedAt ? ` · ${new Date(preview.finishedAt).toLocaleString()}` : ""}</p> : null}
                 {preview.integrity ? (
                   <div className="mt-2 rounded-md border border-[#e6e9f2] bg-white p-2 text-xs">
                     <p className={preview.integrity.complete ? "text-emerald-700" : "text-amber-800"}>{preview.integrity.label}</p>
@@ -687,7 +733,7 @@ export default function GameChecksPage() {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-4" onMouseDown={(event) => { if (event.target === event.currentTarget && pending === "") setConfirming(false); }}>
           <section role="dialog" aria-modal="true" aria-labelledby="start-game-check" className="w-full max-w-md rounded-xl border border-[#e6e9f2] bg-white p-5 shadow-xl">
             <h2 id="start-game-check" className="text-lg font-semibold text-slate-900">按厂商抽查进入</h2>
-            <p className="mt-2 text-sm text-slate-600">使用刚才授权的同一个浏览器。每个厂商随机抽取下面填写的数量，点击页面上的游戏卡片进入游戏。这一步不是预览目录。不会用地址跳进游戏，也不会下注、旋转、购买、存款、提款或领取。</p>
+            <p className="mt-2 text-sm text-slate-600">使用刚才授权的同一个浏览器，并绑定这次确认的目录快照{preview?.snapshotId ? ` ${preview.snapshotId.slice(0, 8)}` : ""}{preview?.version ? `，版本 ${preview.version}` : ""}{preview?.finishedAt ? `，${new Date(preview.finishedAt).toLocaleString()}` : ""}。每个厂商随机抽取下面填写的数量，点击页面上的游戏卡片进入游戏。这一步不是预览目录。不会用地址跳进游戏，也不会下注、旋转、购买、存款、提款或领取。</p>
             <div className="mt-4 grid gap-3">
               <Field label="每个厂商抽查数量">
                 <TextInput type="number" min={1} max={100} value={perVendor} onChange={(event) => setPerVendor(event.target.value)} />

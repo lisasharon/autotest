@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { Prisma } from "@/generated/prisma/client";
@@ -11,7 +12,8 @@ import { prisma, type AppUser } from "@/lib/prisma";
 import { isLoopbackHost } from "@/lib/sandbox";
 import { assessLaunchTeaching, buildSampleCandidate, matchCandidate, publicLaunchRequests, type SampleCandidate } from "@/lib/game-criteria";
 import { describeTeachingPhase, observedRuleReady, ruleGapMessage, teachingCollection, type TeachingPhase, type TeachingRecordView } from "@/lib/game-rule-state";
-import { catalogFilePath, catalogIntegrity, loadGameCatalog } from "@/lib/game-list-sync";
+import { allocateSnapshotVersion, verifyBoundSnapshot, writeSnapshotMeta } from "@/lib/catalog-snapshot";
+import { catalogIntegrity, catalogSnapshotFile } from "@/lib/game-list-sync";
 import { isCasinoCatalogPath } from "@/runner/api-catalog";
 import { beginTeaching, closeStrayGamePages, finishTeaching, observeSampleGame, readGameCatalog, readPageSnapshot, releaseTeaching, runGameCheck, teachingStatus, type CatalogDiagnostics, type GameCheckDraft } from "@/runner/game-check-runner";
 import { captureTeachSnapshot } from "@/runner/teach-snapshot";
@@ -120,11 +122,18 @@ export async function currentGameLogin(user: AppUser, projectId: string, environ
     orderBy: { createdAt: "desc" },
   });
   if (!grant) {
-    return {
-      item: null,
-      preview: null,
-      session: interpretBrowserSession({ now: Date.now(), grantStatus: "", expiresAt: null, localOwned: false, heartbeatAt: null, closedReason: "", pageAuth: "unknown", boundTaskId: "" }),
-    };
+    const historical = await prisma.loginGrant.findFirst({
+      where: { userId: user.id, projectId, environmentId },
+      orderBy: { createdAt: "desc" },
+    });
+    if (!historical?.preview) {
+      return {
+        item: null,
+        preview: null,
+        session: interpretBrowserSession({ now: Date.now(), grantStatus: "", expiresAt: null, localOwned: false, heartbeatAt: null, closedReason: "", pageAuth: "unknown", boundTaskId: "" }),
+      };
+    }
+    return { item: presentGrant(historical), session: await describeGrantSession(historical), preview: publicStoredPreview(historical.preview) };
   }
   let current = grant;
   const clockPast = grant.status === "AUTHORIZED" && Boolean(grant.expiresAt && grant.expiresAt.getTime() <= Date.now());
@@ -160,11 +169,94 @@ export async function previewGameCatalog(user: AppUser, input: unknown) {
   const startPath = cleanStartPath(input);
   const live = await requireLive(grant.id);
   const criteria = await activeObservedCriteria(grant.projectId, grant.environmentId);
-  const read = await readGameCatalog({ page: live.page, origin: live.origin, startPath, cardSelector: BUILTIN_PARSER.cardSelector });
+  const previous = grant.preview && typeof grant.preview === "object" ? grant.preview as Record<string, unknown> : {};
+  const previousId = typeof previous.snapshotId === "string" ? previous.snapshotId : "";
+  const snapshotId = randomUUID();
+  const version = await allocateSnapshotVersion(grant.environmentId);
+  const startedAt = new Date().toISOString();
+  const casino = isCasinoCatalogPath(startPath);
+  const catalogPath = casino ? catalogSnapshotFile(grant.environmentId, snapshotId) : "";
+  const baselinePath = casino && previousId ? catalogSnapshotFile(grant.environmentId, previousId) : "";
+  await prisma.loginGrant.update({
+    where: { id: grant.id },
+    data: {
+      preview: {
+        ...previous,
+        ...preservedTeaching(grant.preview),
+        viewKind: "scanning",
+        scanningSnapshotId: snapshotId,
+        scanningVersion: version,
+        scanningStartedAt: startedAt,
+        startPath,
+      } as Prisma.InputJsonValue,
+    },
+  });
+  let read: Awaited<ReturnType<typeof readGameCatalog>>;
+  try {
+    read = await readGameCatalog({ page: live.page, origin: live.origin, startPath, cardSelector: BUILTIN_PARSER.cardSelector, catalogPath, baselinePath });
+  } catch (error) {
+    const finishedAt = new Date().toISOString();
+    const message = error instanceof Error ? error.message : "扫描失败";
+    const hadReady = Boolean(previousId) && previous.viewKind !== "failed";
+    await writeSnapshotMeta({
+      snapshotId,
+      version,
+      projectId: grant.projectId,
+      environmentId: grant.environmentId,
+      grantId: grant.id,
+      startPath,
+      source: "页面扫描",
+      startedAt,
+      finishedAt,
+      status: "failed",
+      gameCount: 0,
+      integrityComplete: null,
+    });
+    await prisma.loginGrant.update({
+      where: { id: grant.id },
+      data: {
+        preview: {
+          ...(hadReady ? previous : { startPath, games: [], discovered: 0, counts: { open: 0, maintenance: 0, closed: 0, unknown: 0 }, notice: message }),
+          ...preservedTeaching(grant.preview),
+          viewKind: hadReady ? "failed-old" : "failed",
+          failureNote: hadReady ? "本次预览失败，以下为旧快照" : "扫描失败",
+          failureAt: finishedAt,
+        } as Prisma.InputJsonValue,
+      },
+    });
+    throw new ApiError(400, message);
+  }
   const counts = countCards(read.cards);
-  const integrity = "catalog" in read && read.catalog ? catalogIntegrity(read.catalog) : null;
+  const catalog = "catalog" in read && read.catalog ? read.catalog : null;
+  const integrity = catalog ? catalogIntegrity(catalog) : null;
+  const finishedAt = new Date().toISOString();
+  await writeSnapshotMeta({
+    snapshotId,
+    version,
+    projectId: grant.projectId,
+    environmentId: grant.environmentId,
+    grantId: grant.id,
+    startPath,
+    source: "页面扫描",
+    startedAt,
+    finishedAt,
+    status: "ready",
+    gameCount: catalog ? catalog.games.length : read.cards.length,
+    integrityComplete: integrity ? integrity.complete : null,
+  });
   const preview = {
     source: SOURCE,
+    snapshotId,
+    version,
+    startedAt,
+    finishedAt,
+    snapshotSource: "页面扫描",
+    viewKind: "current",
+    failureNote: "",
+    failureAt: "",
+    projectId: grant.projectId,
+    environmentId: grant.environmentId,
+    grantId: grant.id,
     startPath,
     needsHuman: read.needsHuman,
     notice: read.notice,
@@ -438,22 +530,32 @@ function candidateSnapshot(value: unknown) {
 function publicStoredPreview(value: unknown) {
   if (!value || typeof value !== "object") return null;
   const preview = value as Record<string, unknown>;
-  if (!preview.startPath) return null;
-  const discovery = discoveryPages(preview.games, preview.observations, preview.unclassified, confirmedKeysFrom(preview), correctionsFrom(preview));
+  if (!preview.startPath && preview.viewKind !== "scanning") return null;
+  const scanning = preview.viewKind === "scanning";
+  const discovery = scanning ? null : discoveryPages(preview.games, preview.observations, preview.unclassified, confirmedKeysFrom(preview), correctionsFrom(preview));
   return {
     startPath: String(preview.startPath || ""),
-    needsHuman: Boolean(preview.needsHuman),
-    notice: String(preview.notice || ""),
-    discovered: Number(preview.discovered || 0),
-    counts: preview.counts,
-    diagnostics: preview.diagnostics,
+    needsHuman: scanning ? false : Boolean(preview.needsHuman),
+    notice: scanning ? "" : String(preview.notice || ""),
+    discovered: scanning ? 0 : Number(preview.discovered || 0),
+    counts: scanning ? { open: 0, maintenance: 0, closed: 0, unknown: 0 } : preview.counts,
+    diagnostics: scanning ? null : preview.diagnostics,
     ruleLabel: String(preview.ruleLabel || "未经验证"),
     ruleConfirmed: Boolean(preview.ruleConfirmed),
-    scannedAt: String(preview.scannedAt || ""),
+    scannedAt: scanning ? String(preview.scanningStartedAt || "") : String(preview.scannedAt || preview.finishedAt || ""),
     catalogSource: String(preview.catalogSource || "页面渲染"),
-    games: Array.isArray(preview.games) ? preview.games : [],
-    integrity: preview.integrity && typeof preview.integrity === "object" ? preview.integrity : null,
+    games: scanning || !Array.isArray(preview.games) ? [] : preview.games,
+    integrity: !scanning && preview.integrity && typeof preview.integrity === "object" ? preview.integrity : null,
     discovery,
+    snapshotId: String(scanning ? preview.scanningSnapshotId || "" : preview.snapshotId || ""),
+    version: Number(scanning ? preview.scanningVersion || 0 : preview.version || 0),
+    startedAt: String(scanning ? preview.scanningStartedAt || "" : preview.startedAt || ""),
+    finishedAt: scanning ? "" : String(preview.finishedAt || preview.scannedAt || ""),
+    snapshotSource: String(preview.snapshotSource || ""),
+    viewKind: String(preview.viewKind || ""),
+    failureNote: String(preview.failureNote || ""),
+    failureAt: String(preview.failureAt || ""),
+    grantId: String(preview.grantId || ""),
   };
 }
 
@@ -808,7 +910,7 @@ export async function confirmGameCriterion(user: AppUser, input: unknown) {
 }
 
 export async function createGameCheck(user: AppUser, input: unknown) {
-  const body = input && typeof input === "object" ? input as { grantId?: string; maxGames?: number; startPath?: string; launchTimeoutSec?: number; recheckFailed?: boolean; skipPassed?: boolean } : {};
+  const body = input && typeof input === "object" ? input as { grantId?: string; maxGames?: number; startPath?: string; launchTimeoutSec?: number; recheckFailed?: boolean; skipPassed?: boolean; snapshotId?: string } : {};
   const patrol = parsePatrolOptions(body);
   const grant = await usableGrant(user, body.grantId || "");
   const gate = await assertRunnable(grant.environment.baseUrl, grant.environment.automationEnabled, grant.origin);
@@ -819,11 +921,25 @@ export async function createGameCheck(user: AppUser, input: unknown) {
   const policy = await gameCheckPolicyReason({ baseUrl: grant.environment.baseUrl, automationEnabled: grant.environment.automationEnabled, origin: grant.origin, maxGames, runningOthers: 0 });
   if (policy) throw new ApiError(400, policy);
   const startPath = cleanStartPath(input);
+  if (grant.preview && typeof grant.preview === "object" && (grant.preview as { viewKind?: string }).viewKind === "scanning") {
+    throw new ApiError(400, "目录还在扫描，请等这次预览完成");
+  }
   const preview = storedPreview(grant.preview);
   if (!preview || preview.startPath !== startPath) throw new ApiError(400, "请先预览当前目录页面，确认游戏清单后再开始");
+  if (preview.viewKind === "failed" || preview.viewKind === "failed-old") throw new ApiError(400, "本次预览失败，不能用旧快照开始检查");
+  const snapshotId = String(body.snapshotId || "");
+  if (!snapshotId || snapshotId !== preview.snapshotId) throw new ApiError(400, "请确认这次目录快照后再开始检查");
+  const bound = await verifyBoundSnapshot({
+    snapshotId,
+    projectId: grant.projectId,
+    environmentId: grant.environmentId,
+    grantId: grant.id,
+    startPath,
+    casino: isCasinoCatalogPath(startPath),
+  });
+  if (!bound.ok) throw new ApiError(400, bound.message);
   if (preview.needsHuman) throw new ApiError(400, preview.notice || "目录页需要人工处理，不能开始检查");
-  const storedCatalog = isCasinoCatalogPath(startPath) ? await loadGameCatalog(catalogFilePath(grant.origin)) : null;
-  const integrity = storedCatalog ? catalogIntegrity(storedCatalog) : null;
+  const integrity = bound.integrity;
   if (integrity && !integrity.complete) throw new ApiError(400, integrity.label);
   if (preview.discovered === 0) {
     throw new ApiError(400, `目录解析失败，未发现入口。${preview.diagnostics?.reason || preview.notice || "请确认页面和解析规则。"}`);
@@ -859,6 +975,12 @@ export async function createGameCheck(user: AppUser, input: unknown) {
         confirmedUnknownKeys: confirmedKeysFrom(grant.preview),
         candidates: candidateSnapshot(grant.preview),
         notice: preview.notice,
+        snapshotId,
+        version: preview.version,
+        projectId: grant.projectId,
+        environmentId: grant.environmentId,
+        grantId: grant.id,
+        startPath,
         ruleVersion: criteria?.version ?? 0,
         ruleLabel: criteria?.label ?? "未经验证",
         ruleConfirmed: Boolean(criteria),
@@ -1000,6 +1122,18 @@ export async function processGameCheck(taskId: string) {
   const rule = await activeObservedCriteria(task.projectId, task.environmentId);
   const target = await prisma.allowedBaseUrl.findUnique({ where: { baseUrl: gate.baseUrl } });
   const gapMs = gate.kind === "SANDBOX" ? Math.max(GAME_CHECK_LIMITS.sandboxGapMs, target?.minIntervalMs || 0) : Math.max(0, target?.minIntervalMs || 0);
+  const bound = await verifyBoundSnapshot({
+    snapshotId: snapshotIdFrom(task.catalog),
+    projectId: task.projectId,
+    environmentId: task.environmentId,
+    grantId: task.grantId,
+    startPath: task.startPath,
+    casino: isCasinoCatalogPath(task.startPath),
+  });
+  if (!bound.ok) {
+    await finishOwnedTask(taskId, "FAILED", "NONE", bound.message);
+    return;
+  }
   const checkpoint = checkpointFrom(task.catalog);
   const patrol = readStoredPatrol(task.catalog);
   const priorItems = await prisma.gameCheckItem.findMany({ where: { taskId }, select: { gameKey: true, name: true, checkStatus: true } });
@@ -1025,6 +1159,7 @@ export async function processGameCheck(taskId: string) {
       priorAttempts: checkpoint.attemptedLaunches,
       gapMs,
       taskId,
+      catalogPath: bound.catalogPath,
       shouldCancel: async () => Boolean((await prisma.gameCheckTask.findUnique({ where: { id: taskId }, select: { cancelRequested: true } }))?.cancelRequested),
       onItem: (item) => persistGameItem(taskId, item),
       grantExpired: async () => {
@@ -1417,6 +1552,11 @@ async function requireLive(grantId: string) {
   throw new ApiError(400, session?.message || "连接状态未知，正在重连。不能据此判断浏览器已关闭。");
 }
 
+function snapshotIdFrom(value: unknown) {
+  if (!value || typeof value !== "object" || !("snapshotId" in value)) return "";
+  return String((value as { snapshotId?: string }).snapshotId || "");
+}
+
 function storedPreview(value: unknown) {
   if (!value || typeof value !== "object") return null;
   const preview = value as {
@@ -1429,10 +1569,18 @@ function storedPreview(value: unknown) {
     counts?: { open?: number; maintenance?: number; closed?: number; unknown?: number };
     diagnostics?: CatalogDiagnostics;
     observations?: ObservedPreview[];
+    snapshotId?: string;
+    viewKind?: string;
+    version?: number;
+    grantId?: string;
   };
-  if (!preview.startPath) return null;
+  if (!preview.startPath || preview.viewKind === "scanning") return null;
   return {
     startPath: preview.startPath,
+    snapshotId: String(preview.snapshotId || ""),
+    viewKind: String(preview.viewKind || ""),
+    version: Number(preview.version || 0),
+    grantId: String(preview.grantId || ""),
     needsHuman: Boolean(preview.needsHuman),
     notice: preview.notice || "",
     discovered: Number(preview.discovered || 0),

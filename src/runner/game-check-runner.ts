@@ -3,7 +3,7 @@ import path from "node:path";
 import { artifactDir } from "@/lib/config";
 import { assessLaunchSignals, canLaunchGame, capWait, cardFromGameLink, catalogAdvance, catalogCoverage, catalogFailureReason, decideHref, formatCatalogAmount, formatCheckEvidence, gameCheckLimits, GAME_CHECK_LIMITS, interpretRecordedCards, isAllowedGameHost, judgeEntry, observationFromUrl, parseCatalogProgress, pendingHostObservation, sampleCardsPerVendor, selectCatalogLinks, skipReason, countCards, unclassifiedCards, type CatalogStatus, type CheckEvidence, type GameCard, type ObservedRequest, type RawGameCard, type RequestPhase, type SurfaceCard } from "@/lib/game-catalog";
 import { nextFrameEvents, observeGame, type FrameMarks } from "@/lib/observe-log";
-import { catalogFilePath, loadGameCatalog } from "@/lib/game-list-sync";
+import { loadGameCatalog } from "@/lib/game-list-sync";
 import { buildApiGameCatalog, isCasinoCatalogPath } from "@/runner/api-catalog";
 import { startTeachCapture, stopTeachCapture } from "@/runner/teach-snapshot";
 import { judgeGameScreenshot, paintIsMeaningful, pngDifference, scanPng, type VisionJudgement } from "@/lib/screenshot-judge";
@@ -86,7 +86,7 @@ export type VendorSample = GameCard & { catalogPath: string };
 
 const EMPTY_NOTICE = "这个目录页上没有读到游戏入口。请确认当前已登录并停在娱乐场目录，或调整解析规则后重新预览。";
 
-export async function readGameCatalog(input: { page: import("playwright").Page; origin: string; startPath: string; cardSelector: string }) {
+export async function readGameCatalog(input: { page: import("playwright").Page; origin: string; startPath: string; cardSelector: string; catalogPath?: string; baselinePath?: string }) {
   if (isCasinoCatalogPath(input.startPath)) {
     const built = await buildApiGameCatalog(input);
     if (built) return built;
@@ -125,13 +125,25 @@ export async function runGameCheck(input: {
   priorAttempts?: number;
   gapMs: number;
   taskId: string;
+  catalogPath?: string;
   shouldCancel: () => Promise<boolean>;
   grantExpired: () => Promise<string>;
   onItem?: (item: GameCheckDraft) => Promise<void>;
 }): Promise<GameCheckOutcome> {
   const observations: ObservedRequest[] = [];
   const stopWatch = watchRequests(input.page, input.origin, input.startPath, observations, gameCheckLimits().maxRecorded, "页面加载");
-  const stored = isCasinoCatalogPath(input.startPath) ? await loadGameCatalog(catalogFilePath(input.origin)) : null;
+  let stored: Awaited<ReturnType<typeof loadGameCatalog>> = null;
+  if (isCasinoCatalogPath(input.startPath)) {
+    if (!input.catalogPath) {
+      stopWatch();
+      return pack("FAILED", "NONE", "没有绑定目录快照，没有读取其他目录", [], [], "没有绑定目录快照，没有读取其他目录", emptyDiagnostics(input.startPath, input.cardSelector, "没有绑定目录快照"), true, observations);
+    }
+    stored = await loadGameCatalog(input.catalogPath);
+    if (!stored) {
+      stopWatch();
+      return pack("FAILED", "NONE", "确认的目录快照不存在，没有改读其他目录", [], [], "确认的目录快照不存在，没有改读其他目录", emptyDiagnostics(input.startPath, input.cardSelector, "确认的目录快照不存在"), true, observations);
+    }
+  }
   let read: { cards: GameCard[]; notice: string; needsHuman: boolean; stopKind: GameCheckStopName; diagnostics: CatalogDiagnostics; externalHosts: string[] };
   if (stored && stored.games.length > 0) {
     stopWatch();
@@ -153,6 +165,9 @@ export async function runGameCheck(input: {
       diagnostics: emptyDiagnostics(input.startPath, input.cardSelector, notice),
       externalHosts: [],
     };
+  } else if (stored) {
+    stopWatch();
+    return pack("FAILED", "NONE", "确认的目录快照没有可检查的游戏，没有改读其他目录", [], [], "确认的目录快照没有可检查的游戏，没有改读其他目录", emptyDiagnostics(input.startPath, input.cardSelector, "确认的目录快照没有可检查的游戏"), true, observations);
   } else {
     const opened = await openCatalog(input.page, input.origin, input.startPath);
     if (opened) {

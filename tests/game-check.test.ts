@@ -6,7 +6,7 @@ import path from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import { assessLaunchSignals, canLaunchGame, capWait, cardFromGameLink, cardsFromVisible, catalogAdvance, catalogCoverage, catalogFailureReason, classifyCatalogStatus, classifySurfaceCard, clampGameCount, decideHref, formatCatalogAmount, formatCheckEvidence, gameCheckLimits, interpretCards, isAllowedGameHost, judgeEntry, observationFromUrl, parseCatalogProgress, parsePatrolOptions, requestGroup, requestPurpose, sampleCardsPerVendor, selectCatalogLinks, vendorRuleCovers, type CheckEvidence } from "@/lib/game-catalog";
 import { assessLaunchTeaching, suggestEntryLocator } from "@/lib/game-criteria";
-import { accumulatePages, catalogIntegrity, catalogSummary, confirmAccumulatedList, confirmEmptyCategory, decideCatalogDepth, frontPageListKey, isLobbyFrontPage, loadMoreBudget, menuReport, providerCodesFromAnchors, readFrontPageList, reconcileCatalog, type GameCatalogFile } from "@/lib/game-list-sync";
+import { accumulatePages, catalogIntegrity, catalogSnapshotFile, catalogSummary, confirmAccumulatedList, confirmEmptyCategory, decideCatalogDepth, frontPageListKey, isLobbyFrontPage, loadMoreBudget, menuReport, providerCodesFromAnchors, readFrontPageList, reconcileCatalog, type GameCatalogFile } from "@/lib/game-list-sync";
 import { assertNoCoordinateRule, buildSurfaceReport, classifyControl, redactSurfaceText } from "@/lib/game-surface";
 import { visionFromPixels } from "@/lib/screenshot-judge";
 import { collectStartBlockers, ruleGapMessage, teachingCollection } from "@/lib/game-rule-state";
@@ -23,6 +23,13 @@ let mode: "lobby" | "challenge" | "empty" = "lobby";
 let catalogShrink = false;
 let providerDeepPages = 0;
 let allowedPort = 0;
+
+async function confirmedSnapshot(grantId: string) {
+  const row = await prisma.loginGrant.findUnique({ where: { id: grantId }, select: { preview: true } });
+  const preview = row?.preview;
+  if (!preview || typeof preview !== "object" || !("snapshotId" in preview)) return "";
+  return String((preview as { snapshotId?: string }).snapshotId || "");
+}
 
 function catalogGame(id: number, name: string, status: number, providerStatus: number, provider: string) {
   return { game_id: id, game_code: `c${id}`, game_name: name, provider_code: provider, provider_status: providerStatus, status, img_url: "https://cdn.example/hidden.png", rtp: 96.5, volatility: "high", player_amount: 12, idx: id };
@@ -970,7 +977,7 @@ describe("游戏接入检查", () => {
     expect(matched.matchedCards.some((card) => card.gameKey === "lucky")).toBe(true);
     await confirmGameCriterion(member, { grantId: grant.item.id, confirm: true });
 
-    const created = await createGameCheck(member, { grantId: grant.item.id, maxGames: 8 });
+    const created = await createGameCheck(member, { snapshotId: await confirmedSnapshot(grant.item.id), grantId: grant.item.id, maxGames: 8 });
     await processGameCheck(created.item.id);
     const report = await getGameCheck(member, created.item.id);
     expect(report.item.executionMode).toBe("MOCK");
@@ -1046,7 +1053,7 @@ describe("游戏接入检查", () => {
     const grant = await authorized(member, project.id, environment.id);
     const preview = await previewGameCatalog(member, { grantId: grant.item.id });
     expect(preview.needsHuman).toBe(true);
-    await expect(createGameCheck(member, { grantId: grant.item.id, maxGames: 3 })).rejects.toMatchObject({ status: 400 });
+    await expect(createGameCheck(member, { snapshotId: await confirmedSnapshot(grant.item.id), grantId: grant.item.id, maxGames: 3 })).rejects.toMatchObject({ status: 400 });
     expect(hits["/games/lucky"] || 0).toBe(0);
   }, 60_000);
 
@@ -1056,7 +1063,7 @@ describe("游戏接入检查", () => {
     const grant = await authorized(member, project.id, environment.id);
     const preview = await previewGameCatalog(member, { grantId: grant.item.id });
     expect(preview.discovered).toBe(0);
-    await expect(createGameCheck(member, { grantId: grant.item.id, maxGames: 3 })).rejects.toThrow(/目录解析失败/);
+    await expect(createGameCheck(member, { snapshotId: await confirmedSnapshot(grant.item.id), grantId: grant.item.id, maxGames: 3 })).rejects.toThrow(/目录解析失败/);
     expect(hasLiveLogin(grant.item.id)).toBe(true);
   }, 60_000);
 
@@ -1068,7 +1075,7 @@ describe("游戏接入检查", () => {
     await previewCriterionMatch(member, { grantId: grant.item.id });
     await confirmGameCriterion(member, { grantId: grant.item.id, confirm: true });
     hits["/games/lucky"] = 0;
-    const created = await createGameCheck(member, { grantId: grant.item.id, maxGames: 3 });
+    const created = await createGameCheck(member, { snapshotId: await confirmedSnapshot(grant.item.id), grantId: grant.item.id, maxGames: 3 });
     await cancelGameCheck(member, created.item.id);
     const report = await getGameCheck(member, created.item.id);
     expect(report.item.status).toBe("CANCELLED");
@@ -1096,7 +1103,7 @@ describe("游戏接入检查", () => {
     expect(blank.notice).toContain("未加载完成");
     const one = await previewGameCatalog(member, { grantId: grant.item.id, startPath: "/one" });
     expect(one.counts).toMatchObject({ maintenance: 1, closed: 1, unknown: 1 });
-    const created = await createGameCheck(member, { grantId: grant.item.id, startPath: "/one" });
+    const created = await createGameCheck(member, { snapshotId: await confirmedSnapshot(grant.item.id), grantId: grant.item.id, startPath: "/one" });
     await processGameCheck(created.item.id);
     const report = await getGameCheck(member, created.item.id);
     const byKey = Object.fromEntries(report.item.items.map((item) => [item.gameKey, item]));
@@ -1253,7 +1260,7 @@ describe("游戏接入检查", () => {
     const revoked = await prisma.loginGrant.findUniqueOrThrow({ where: { id: grant.item.id } });
     expect(revoked.status).toBe("REVOKED");
     expect(revoked.storageEnc).toBeNull();
-    await expect(createGameCheck(member, { grantId: grant.item.id, maxGames: 1 })).rejects.toMatchObject({ status: 400 });
+    await expect(createGameCheck(member, { snapshotId: await confirmedSnapshot(grant.item.id), grantId: grant.item.id, maxGames: 1 })).rejects.toMatchObject({ status: 400 });
 
     const again = await authorized(member, project.id, environment.id);
     await prisma.loginGrant.update({ where: { id: again.item.id }, data: { expiresAt: new Date(Date.now() - 1000) } });
@@ -1268,7 +1275,7 @@ describe("游戏接入检查", () => {
     const { member, project, environment } = await fixture();
     const grant = await authorized(member, project.id, environment.id);
     await previewGameCatalog(member, { grantId: grant.item.id });
-    const created = await createGameCheck(member, { grantId: grant.item.id, maxGames: 2 });
+    const created = await createGameCheck(member, { snapshotId: await confirmedSnapshot(grant.item.id), grantId: grant.item.id, maxGames: 2 });
     const parked = parkLiveForTest(grant.item.id);
     try {
       await processGameCheck(created.item.id);
@@ -1309,7 +1316,7 @@ describe("游戏接入检查", () => {
     expect(preview.games.find((game) => game.gameKey === "new-1")?.catalogStatus).toBe("UNKNOWN");
     expect(hits["/deposit/now"] || 0).toBe(0);
     expect(hits["/casino/category/new"] || 0).toBeGreaterThan(0);
-    const created = await createGameCheck(member, { grantId: grant.item.id, startPath: "/shelf", maxGames: 8 });
+    const created = await createGameCheck(member, { snapshotId: await confirmedSnapshot(grant.item.id), grantId: grant.item.id, startPath: "/shelf", maxGames: 8 });
     await processGameCheck(created.item.id);
     const report = await getGameCheck(member, created.item.id);
     expect(report.item.executionMode).toBe("MOCK");
@@ -1395,7 +1402,7 @@ describe("游戏接入检查", () => {
     const { member, project, environment } = await fixture();
     const grant = await authorized(member, project.id, environment.id);
     await previewGameCatalog(member, { grantId: grant.item.id, startPath: "/vision" });
-    const created = await createGameCheck(member, { grantId: grant.item.id, startPath: "/vision", maxGames: 3 });
+    const created = await createGameCheck(member, { snapshotId: await confirmedSnapshot(grant.item.id), grantId: grant.item.id, startPath: "/vision", maxGames: 3 });
     await processGameCheck(created.item.id);
     const report = await getGameCheck(member, created.item.id);
     const byKey = Object.fromEntries(report.item.items.map((item) => [item.gameKey, item]));
@@ -1419,7 +1426,7 @@ describe("游戏接入检查", () => {
       const { member, project, environment } = await fixture();
       const grant = await authorized(member, project.id, environment.id);
       await previewGameCatalog(member, { grantId: grant.item.id, startPath: "/hosts" });
-      const created = await createGameCheck(member, { grantId: grant.item.id, startPath: "/hosts", maxGames: 3 });
+      const created = await createGameCheck(member, { snapshotId: await confirmedSnapshot(grant.item.id), grantId: grant.item.id, startPath: "/hosts", maxGames: 3 });
       await processGameCheck(created.item.id);
       const report = await getGameCheck(member, created.item.id);
       const byKey = Object.fromEntries(report.item.items.map((item) => [item.gameKey, item]));
@@ -1443,7 +1450,10 @@ describe("游戏接入检查", () => {
       const { member, project, environment } = await fixture();
       const grant = await authorized(member, project.id, environment.id);
       const first = await previewGameCatalog(member, { grantId: grant.item.id, startPath: "/casino" });
-      const saved = JSON.parse(await readFile(path.join(directory, "games.json"), "utf8")) as GameCatalogFile;
+      const savedPath = catalogSnapshotFile(environment.id, String(first.snapshotId || ""));
+      expect(savedPath.includes(environment.id)).toBe(true);
+      expect(savedPath.includes("127.0.0.1")).toBe(false);
+      const saved = JSON.parse(await readFile(savedPath, "utf8")) as GameCatalogFile;
       const summary = catalogSummary(saved);
       expect(JSON.stringify(summary)).not.toContain("甲");
       expect(JSON.stringify(saved)).not.toContain("rtp");
@@ -1509,22 +1519,22 @@ describe("游戏接入检查", () => {
       expect(first.notice).toContain("平均每页");
       const seenAt = saved.games.find((game) => game.gameId === "1")?.firstSeenAt;
       saved.interrupted = true;
-      await writeFile(path.join(directory, "games.json"), JSON.stringify(saved));
+      await writeFile(savedPath, JSON.stringify(saved));
       const todos = "/game/api/v1/frontPage/casino/todos";
       const todosBefore = hits[todos] || 0;
-      await previewGameCatalog(member, { grantId: grant.item.id, startPath: "/casino" });
+      const second = await previewGameCatalog(member, { grantId: grant.item.id, startPath: "/casino" });
       expect(hits[todos] || 0).toBe(todosBefore);
-      const resumed = JSON.parse(await readFile(path.join(directory, "games.json"), "utf8")) as GameCatalogFile;
+      const resumed = JSON.parse(await readFile(catalogSnapshotFile(environment.id, String(second.snapshotId || "")), "utf8")) as GameCatalogFile;
       expect(resumed.games.some((game) => game.gameId === "3")).toBe(true);
       expect(resumed.interrupted).toBe(false);
       catalogShrink = true;
-      await previewGameCatalog(member, { grantId: grant.item.id, startPath: "/casino" });
-      const next = JSON.parse(await readFile(path.join(directory, "games.json"), "utf8")) as GameCatalogFile;
+      const third = await previewGameCatalog(member, { grantId: grant.item.id, startPath: "/casino" });
+      const next = JSON.parse(await readFile(catalogSnapshotFile(environment.id, String(third.snapshotId || "")), "utf8")) as GameCatalogFile;
       expect(next.games.find((game) => game.gameId === "1")?.firstSeenAt).toBe(seenAt);
       expect(next.games.some((game) => game.gameId === "3")).toBe(false);
       expect(next.notice).toContain("消失 丙");
       expect(catalogSummary(next).unionSize).toBe(5);
-      const created = await createGameCheck(member, { grantId: grant.item.id, startPath: "/casino", maxGames: 1 });
+      const created = await createGameCheck(member, { snapshotId: await confirmedSnapshot(grant.item.id), grantId: grant.item.id, startPath: "/casino", maxGames: 1 });
       await processGameCheck(created.item.id);
       const report = await getGameCheck(member, created.item.id);
       expect(JSON.stringify(report.item.catalog)).toContain("检查清单来自 games.json");
@@ -1554,7 +1564,7 @@ describe("游戏接入检查", () => {
     const { member, project, environment } = await fixture();
     const grant = await authorized(member, project.id, environment.id);
     await previewGameCatalog(member, { grantId: grant.item.id, startPath: "/patrol" });
-    const created = await createGameCheck(member, { grantId: grant.item.id, startPath: "/patrol", maxGames: 2, launchTimeoutSec: 8, recheckFailed: false, skipPassed: true });
+    const created = await createGameCheck(member, { snapshotId: await confirmedSnapshot(grant.item.id), grantId: grant.item.id, startPath: "/patrol", maxGames: 2, launchTimeoutSec: 8, recheckFailed: false, skipPassed: true });
     const stored = await prisma.gameCheckTask.findUniqueOrThrow({ where: { id: created.item.id } });
     expect(JSON.stringify(stored.catalog)).toContain("8000");
     await processGameCheck(created.item.id);
@@ -1582,7 +1592,7 @@ describe("游戏接入检查", () => {
       expect(page).toBeTruthy();
       await page?.goto(new URL("/nav", baseUrl).toString(), { waitUntil: "domcontentloaded" });
       const providerBefore = hits["/casino/category/provider/ACME"] || 0;
-      const created = await createGameCheck(member, { grantId: grant.item.id, startPath: "/casino", perVendor: 1, launchTimeoutSec: 8 });
+      const created = await createGameCheck(member, { snapshotId: await confirmedSnapshot(grant.item.id), grantId: grant.item.id, startPath: "/casino", perVendor: 1, launchTimeoutSec: 8 });
       await processGameCheck(created.item.id);
       const report = await getGameCheck(member, created.item.id);
       expect(hits["/casino/category/provider/ACME"] || 0).toBeGreaterThan(providerBefore);
@@ -1598,7 +1608,7 @@ describe("游戏接入检查", () => {
     const { member, project, environment } = await fixture();
     const grant = await authorized(member, project.id, environment.id);
     await previewGameCatalog(member, { grantId: grant.item.id, startPath: "/vendors" });
-    const created = await createGameCheck(member, { grantId: grant.item.id, startPath: "/vendors", perVendor: 1, launchTimeoutSec: 8 });
+    const created = await createGameCheck(member, { snapshotId: await confirmedSnapshot(grant.item.id), grantId: grant.item.id, startPath: "/vendors", perVendor: 1, launchTimeoutSec: 8 });
     await processGameCheck(created.item.id);
     const report = await getGameCheck(member, created.item.id);
     const vendors = report.item.items.map((item) => item.vendor).sort();
@@ -1627,7 +1637,7 @@ describe("游戏接入检查", () => {
     const { member, project, environment } = await fixture();
     const grant = await authorized(member, project.id, environment.id);
     await previewGameCatalog(member, { grantId: grant.item.id, startPath: "/patrol" });
-    const created = await createGameCheck(member, { grantId: grant.item.id, startPath: "/patrol", maxGames: 1 });
+    const created = await createGameCheck(member, { snapshotId: await confirmedSnapshot(grant.item.id), grantId: grant.item.id, startPath: "/patrol", maxGames: 1 });
     await prisma.loginGrant.update({ where: { id: grant.item.id }, data: { expiresAt: new Date(Date.now() - 1000) } });
     await previewGameCatalog(member, { grantId: grant.item.id, startPath: "/patrol" });
     const during = await prisma.loginGrant.findUniqueOrThrow({ where: { id: grant.item.id } });
@@ -1635,7 +1645,7 @@ describe("游戏接入检查", () => {
     expect(during.expiresAt && during.expiresAt.getTime()).toBeGreaterThan(Date.now());
     await processGameCheck(created.item.id);
     await prisma.loginGrant.update({ where: { id: grant.item.id }, data: { expiresAt: new Date(Date.now() - 1000) } });
-    await expect(createGameCheck(member, { grantId: grant.item.id, startPath: "/patrol", maxGames: 1 })).rejects.toThrow(/重新连接/);
+    await expect(createGameCheck(member, { snapshotId: await confirmedSnapshot(grant.item.id), grantId: grant.item.id, startPath: "/patrol", maxGames: 1 })).rejects.toThrow(/重新连接/);
     const idle = await prisma.loginGrant.findUniqueOrThrow({ where: { id: grant.item.id } });
     expect(idle.status).toBe("AUTHORIZED");
     expect(liveSession(grant.item.id)?.browser.isConnected()).toBe(true);
@@ -1645,7 +1655,7 @@ describe("游戏接入检查", () => {
     const { member, project, environment } = await fixture();
     const grant = await authorized(member, project.id, environment.id);
     await prisma.loginGrant.update({ where: { id: grant.item.id }, data: { expiresAt: new Date(Date.now() - 1000) } });
-    await expect(createGameCheck(member, { grantId: grant.item.id, startPath: "/patrol", maxGames: 1 })).rejects.toThrow(/授权时间已到/);
+    await expect(createGameCheck(member, { snapshotId: await confirmedSnapshot(grant.item.id), grantId: grant.item.id, startPath: "/patrol", maxGames: 1 })).rejects.toThrow(/授权时间已到/);
     const again = await reconnectOwnedLogin(member, grant.item.id);
     expect(again.message).toContain("已重新连接");
     expect(again.item.status).toBe("AUTHORIZED");
@@ -1654,7 +1664,7 @@ describe("游戏接入检查", () => {
     expect(again.session.browserNote).toBe("");
     expect(liveSession(grant.item.id)?.browser.isConnected()).toBe(true);
     await previewGameCatalog(member, { grantId: grant.item.id, startPath: "/patrol" });
-    const created = await createGameCheck(member, { grantId: grant.item.id, startPath: "/patrol", maxGames: 1 });
+    const created = await createGameCheck(member, { snapshotId: await confirmedSnapshot(grant.item.id), grantId: grant.item.id, startPath: "/patrol", maxGames: 1 });
     expect(created.item.status).toBe("QUEUED");
   }, 60_000);
 
@@ -1662,7 +1672,7 @@ describe("游戏接入检查", () => {
     const { member, project, environment } = await fixture();
     const grant = await authorized(member, project.id, environment.id);
     await previewGameCatalog(member, { grantId: grant.item.id, startPath: "/patrol" });
-    const created = await createGameCheck(member, { grantId: grant.item.id, startPath: "/patrol", maxGames: 1 });
+    const created = await createGameCheck(member, { snapshotId: await confirmedSnapshot(grant.item.id), grantId: grant.item.id, startPath: "/patrol", maxGames: 1 });
     await prisma.loginGrant.update({ where: { id: grant.item.id }, data: { expiresAt: new Date(Date.now() - 1000) } });
     const clock = await touchGrantClock(grant.item.id);
     expect(clock.connected).toBe(true);
@@ -1680,7 +1690,7 @@ describe("游戏接入检查", () => {
     const { member, project, environment } = await fixture();
     const grant = await authorized(member, project.id, environment.id);
     await previewGameCatalog(member, { grantId: grant.item.id, startPath: "/patrol/three" });
-    const created = await createGameCheck(member, { grantId: grant.item.id, startPath: "/patrol/three", maxGames: 3, launchTimeoutSec: 8 });
+    const created = await createGameCheck(member, { snapshotId: await confirmedSnapshot(grant.item.id), grantId: grant.item.id, startPath: "/patrol/three", maxGames: 3, launchTimeoutSec: 8 });
     await prisma.loginGrant.update({ where: { id: grant.item.id }, data: { expiresAt: new Date(Date.now() - 1000) } });
     await touchGrantClock(grant.item.id);
     const waited = await applyLoginWaitIfDue(grant.item.id, Date.now() + 11 * 60 * 1000);
@@ -1700,7 +1710,7 @@ describe("游戏接入检查", () => {
       const { member, project, environment } = await fixture();
       const grant = await authorized(member, project.id, environment.id);
       await previewGameCatalog(member, { grantId: grant.item.id, startPath: "/patrol" });
-      const created = await createGameCheck(member, { grantId: grant.item.id, startPath: "/patrol", maxGames: 2 });
+      const created = await createGameCheck(member, { snapshotId: await confirmedSnapshot(grant.item.id), grantId: grant.item.id, startPath: "/patrol", maxGames: 2 });
       await processGameCheck(created.item.id);
       const midway = await getGameCheck(member, created.item.id);
       expect(midway.item.items).toHaveLength(1);
@@ -1720,7 +1730,7 @@ describe("游戏接入检查", () => {
     const { member, project, environment } = await fixture();
     const grant = await authorized(member, project.id, environment.id);
     await previewGameCatalog(member, { grantId: grant.item.id, startPath: "/continue-gate" });
-    const created = await createGameCheck(member, { grantId: grant.item.id, startPath: "/continue-gate", maxGames: 1, launchTimeoutSec: 8 });
+    const created = await createGameCheck(member, { snapshotId: await confirmedSnapshot(grant.item.id), grantId: grant.item.id, startPath: "/continue-gate", maxGames: 1, launchTimeoutSec: 8 });
     await processGameCheck(created.item.id);
     const report = await getGameCheck(member, created.item.id);
     const item = report.item.items.find((row) => row.gameKey === "gate");
@@ -1736,7 +1746,7 @@ describe("游戏接入检查", () => {
     const { member, project, environment } = await fixture();
     const grant = await authorized(member, project.id, environment.id);
     await previewGameCatalog(member, { grantId: grant.item.id, startPath: "/patrol" });
-    const created = await createGameCheck(member, { grantId: grant.item.id, startPath: "/patrol", maxGames: 2, launchTimeoutSec: 8 });
+    const created = await createGameCheck(member, { snapshotId: await confirmedSnapshot(grant.item.id), grantId: grant.item.id, startPath: "/patrol", maxGames: 2, launchTimeoutSec: 8 });
     await processGameCheck(created.item.id);
     const report = await getGameCheck(member, created.item.id);
     const byKey = Object.fromEntries(report.item.items.map((item) => [item.gameKey, item]));
@@ -1753,7 +1763,7 @@ describe("游戏接入检查", () => {
     const { member, project, environment } = await fixture();
     const grant = await authorized(member, project.id, environment.id);
     await previewGameCatalog(member, { grantId: grant.item.id, startPath: "/bounce" });
-    const created = await createGameCheck(member, { grantId: grant.item.id, startPath: "/bounce", maxGames: 1, launchTimeoutSec: 8 });
+    const created = await createGameCheck(member, { snapshotId: await confirmedSnapshot(grant.item.id), grantId: grant.item.id, startPath: "/bounce", maxGames: 1, launchTimeoutSec: 8 });
     await processGameCheck(created.item.id);
     const report = await getGameCheck(member, created.item.id);
     const item = report.item.items.find((row) => row.gameKey === "leave");
@@ -1776,7 +1786,7 @@ describe("游戏接入检查", () => {
     const { member, project, environment } = await fixture();
     const grant = await authorized(member, project.id, environment.id);
     await previewGameCatalog(member, { grantId: grant.item.id, startPath: "/deadline" });
-    const created = await createGameCheck(member, { grantId: grant.item.id, startPath: "/deadline", maxGames: 2, launchTimeoutSec: 5 });
+    const created = await createGameCheck(member, { snapshotId: await confirmedSnapshot(grant.item.id), grantId: grant.item.id, startPath: "/deadline", maxGames: 2, launchTimeoutSec: 5 });
     const started = Date.now();
     await processGameCheck(created.item.id);
     expect(Date.now() - started).toBeLessThan(20_000);
@@ -1802,7 +1812,7 @@ describe("游戏接入检查", () => {
     const grant = await authorized(member, project.id, environment.id);
     await previewGameCatalog(member, { grantId: grant.item.id, startPath: "/auth-batch" });
     const before = hits["/games/after-auth"] || 0;
-    const created = await createGameCheck(member, { grantId: grant.item.id, startPath: "/auth-batch", maxGames: 2, launchTimeoutSec: 8 });
+    const created = await createGameCheck(member, { snapshotId: await confirmedSnapshot(grant.item.id), grantId: grant.item.id, startPath: "/auth-batch", maxGames: 2, launchTimeoutSec: 8 });
     await processGameCheck(created.item.id);
     const report = await getGameCheck(member, created.item.id);
     expect(report.item.stopKind).toBe("AUTH");
@@ -1816,7 +1826,7 @@ describe("游戏接入检查", () => {
     const { member, project, environment } = await fixture();
     const grant = await authorized(member, project.id, environment.id);
     await previewGameCatalog(member, { grantId: grant.item.id, startPath: "/patrol" });
-    const created = await createGameCheck(member, { grantId: grant.item.id, startPath: "/patrol", maxGames: 1 });
+    const created = await createGameCheck(member, { snapshotId: await confirmedSnapshot(grant.item.id), grantId: grant.item.id, startPath: "/patrol", maxGames: 1 });
     await cancelGameCheck(member, created.item.id);
     const report = await getGameCheck(member, created.item.id);
     expect(report.item.status).toBe("CANCELLED");
@@ -1832,7 +1842,7 @@ describe("游戏接入检查", () => {
       const { member, project, environment } = await fixture();
       const grant = await authorized(member, project.id, environment.id);
       await previewGameCatalog(member, { grantId: grant.item.id, startPath: "/plan71" });
-      const created = await createGameCheck(member, { grantId: grant.item.id, startPath: "/plan71", perVendor: 5 });
+      const created = await createGameCheck(member, { snapshotId: await confirmedSnapshot(grant.item.id), grantId: grant.item.id, startPath: "/plan71", perVendor: 5 });
       const opened = await getGameCheck(member, created.item.id);
       expect(opened.item.maxGames).toBe(2000);
       process.env.GAME_CHECK_MAX_GAMES = "20";
@@ -1867,7 +1877,7 @@ describe("游戏接入检查", () => {
       const { member, project, environment } = await fixture();
       const grant = await authorized(member, project.id, environment.id);
       await previewGameCatalog(member, { grantId: grant.item.id, startPath: "/resume" });
-      const created = await createGameCheck(member, { grantId: grant.item.id, startPath: "/resume", perVendor: 3 });
+      const created = await createGameCheck(member, { snapshotId: await confirmedSnapshot(grant.item.id), grantId: grant.item.id, startPath: "/resume", perVendor: 3 });
       const opened = await getGameCheck(member, created.item.id);
       expect(opened.item.maxGames).toBe(2000);
       await processGameCheck(created.item.id);
@@ -1895,7 +1905,7 @@ describe("游戏接入检查", () => {
       const { member, project, environment } = await fixture();
       const grant = await authorized(member, project.id, environment.id);
       await previewGameCatalog(member, { grantId: grant.item.id, startPath: "/resume" });
-      const created = await createGameCheck(member, { grantId: grant.item.id, startPath: "/resume", maxGames: 3 });
+      const created = await createGameCheck(member, { snapshotId: await confirmedSnapshot(grant.item.id), grantId: grant.item.id, startPath: "/resume", maxGames: 3 });
       await processGameCheck(created.item.id);
       const first = await getGameCheck(member, created.item.id);
       expect(first.item.status).toBe("QUEUED");

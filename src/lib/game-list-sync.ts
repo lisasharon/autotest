@@ -548,10 +548,23 @@ export function catalogSummary(file: GameCatalogFile) {
   };
 }
 
-export function catalogFilePath(origin: string) {
-  if (process.env.GAME_CATALOG_DIR) return path.join(process.env.GAME_CATALOG_DIR, "games.json");
-  const host = new URL(origin).host.replace(/[^\w.-]+/g, "_");
-  return path.join(artifactDir(), "game-catalogs", host, "games.json");
+export function catalogSnapshotFile(environmentId: string, snapshotId: string) {
+  const environment = environmentId.replace(/[^a-zA-Z0-9_-]/g, "");
+  const snapshot = snapshotId.replace(/[^a-zA-Z0-9_-]/g, "");
+  if (!environment || !snapshot) throw new Error("目录快照缺少环境或编号");
+  const root = process.env.GAME_CATALOG_DIR || path.join(artifactDir(), "game-catalogs");
+  return path.join(root, environment, snapshot, "games.json");
+}
+
+export function catalogSnapshotMetaFile(environmentId: string, snapshotId: string) {
+  return path.join(path.dirname(catalogSnapshotFile(environmentId, snapshotId)), "meta.json");
+}
+
+export function catalogVersionFile(environmentId: string) {
+  const environment = environmentId.replace(/[^a-zA-Z0-9_-]/g, "");
+  if (!environment) throw new Error("目录快照缺少环境");
+  const root = process.env.GAME_CATALOG_DIR || path.join(artifactDir(), "game-catalogs");
+  return path.join(root, environment, "version.json");
 }
 
 export async function loadGameCatalog(filePath: string): Promise<GameCatalogFile | null> {

@@ -1,7 +1,6 @@
 import { classifyCatalogStatus, gameCheckLimits, observationFromUrl, parseCatalogProgress, type GameCard, type ObservedRequest, type SurfaceCard } from "@/lib/game-catalog";
 import {
   accumulatePages,
-  catalogFilePath,
   catalogSourceDiff,
   categoryTargetFromPath,
   confirmAccumulatedList,
@@ -46,7 +45,7 @@ export function isCasinoCatalogPath(startPath: string) {
   return path === "/casino" || path.startsWith("/casino/");
 }
 
-export async function buildApiGameCatalog(input: { page: import("playwright").Page; origin: string; startPath: string }) {
+export async function buildApiGameCatalog(input: { page: import("playwright").Page; origin: string; startPath: string; catalogPath?: string; baselinePath?: string }) {
   if (!isCasinoCatalogPath(input.startPath)) return null;
   const limits = gameCheckLimits();
   const started = Date.now();
@@ -77,7 +76,7 @@ export async function buildApiGameCatalog(input: { page: import("playwright").Pa
     directoryProviders = directoryOpened ? (await readProviderDirectory(input.page)).map((item) => ({ ...item, providerStatus: "", gameCounts: null, recognition: "全部厂商列表" })) : [];
     if (!directoryOpened) rejected.push("全部厂商列表没有打开，不以大厅列出的部分厂商为准");
     else if (directoryProviders.length === 0) rejected.push("全部厂商列表页没有厂商入口");
-    const previous = await loadGameCatalog(catalogFilePath(input.origin));
+    const previous = input.baselinePath ? await loadGameCatalog(input.baselinePath) : null;
     const baseline = previous?.games || [];
     const resume = previous?.interrupted === true;
     const deep = process.env.DEEP === "1";
@@ -133,7 +132,8 @@ export async function buildApiGameCatalog(input: { page: import("playwright").Pa
         allAveragePageMs,
         menu: menuReport({ menu: lobbyMenu, categoryLinks: links, pageLinks, observed }),
       };
-      return persistGameCatalog(catalogFilePath(input.origin), draft, rejected.length ? `${rejected.join("。")}。` : "", baseline);
+      if (!input.catalogPath) throw new Error("目录快照缺少保存位置，没有改读其他目录");
+      return persistGameCatalog(input.catalogPath, draft, rejected.length ? `${rejected.join("。")}。` : "", baseline);
     };
     for (const target of targets) {
       const saved = resume ? previous?.categories.find((item) => item.path === target.path && item.complete) : undefined;
