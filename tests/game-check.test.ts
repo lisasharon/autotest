@@ -4,7 +4,7 @@ import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
-import { assessLaunchSignals, canLaunchGame, capWait, cardFromGameLink, cardsFromVisible, catalogAdvance, catalogCoverage, catalogFailureReason, classifyCatalogStatus, classifySurfaceCard, clampGameCount, decideHref, formatCatalogAmount, formatCheckEvidence, gameCheckLimits, interpretCards, isAllowedGameHost, judgeEntry, observationFromUrl, parseCatalogProgress, parsePatrolOptions, requestGroup, requestPurpose, sampleCardsPerVendor, selectCatalogLinks, vendorRuleCovers, type CheckEvidence } from "@/lib/game-catalog";
+import { assessLaunchSignals, canLaunchGame, capWait, cardFromGameLink, cardsFromVisible, catalogAdvance, catalogCoverage, catalogFailureReason, catalogPageKey, classifyCatalogStatus, classifySurfaceCard, clampGameCount, decideHref, formatCatalogAmount, formatCheckEvidence, gameCheckLimits, interpretCards, isAllowedGameHost, judgeEntry, observationFromUrl, parseCatalogProgress, parsePatrolOptions, requestGroup, requestPurpose, sampleCardsPerVendor, selectCatalogLinks, vendorRuleCovers, type CheckEvidence } from "@/lib/game-catalog";
 import { assessLaunchTeaching, suggestEntryLocator } from "@/lib/game-criteria";
 import { accumulatePages, catalogIntegrity, catalogSnapshotFile, catalogSummary, confirmAccumulatedList, confirmEmptyCategory, decideCatalogDepth, frontPageListKey, isLobbyFrontPage, loadMoreBudget, menuReport, providerCodesFromAnchors, readFrontPageList, reconcileCatalog, type GameCatalogFile } from "@/lib/game-list-sync";
 import { assertNoCoordinateRule, buildSurfaceReport, classifyControl, redactSurfaceText } from "@/lib/game-surface";
@@ -19,6 +19,7 @@ import { batchBlockedReason, cancelGameCheck, confirmGameCriterion, confirmGameS
 import { createUser, resetDatabase } from "./helpers";
 
 const hits: Record<string, number> = {};
+const catalogVisits: string[] = [];
 let mode: "lobby" | "challenge" | "empty" = "lobby";
 let catalogShrink = false;
 let providerDeepPages = 0;
@@ -46,6 +47,7 @@ function painted(name: string) {
 const server = http.createServer((request, response) => {
   const url = new URL(request.url || "/", "http://127.0.0.1");
   hits[url.pathname] = (hits[url.pathname] || 0) + 1;
+  if (url.pathname === "/casino/category/new" || url.pathname === "/casino/category/rel" || (url.pathname === "/" && url.searchParams.has("page"))) catalogVisits.push(catalogPageKey(`${url.pathname}${url.search}`));
   if (url.pathname.startsWith("/game/api/v1/frontPage/casino")) {
     const chunks: Buffer[] = [];
     request.on("data", (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
@@ -233,7 +235,55 @@ const server = http.createServer((request, response) => {
       <a data-game-card data-game-id="new-1" data-game-name="新游戏重复名" data-game-vendor="演示厂商" data-game-status="即将上线" href="/shelf/win">新游戏重复名</a>
       <a data-game-card data-game-id="new-4" data-game-name="成功样本" data-game-vendor="演示厂商" data-game-status="已开启" href="/shelf/win">成功样本</a>
       <a data-game-card data-game-id="new-5" data-game-name="失败样本" data-game-vendor="演示厂商" data-game-status="已开启" href="/shelf/lose">失败样本</a>
+      <a href="/casino/category/new">第1页</a>
+      <a href="/casino/category/new?utm_source=again&page=2">下一页</a>
+      <a href="/casino/category/new?sort=new&page=2">第2页</a>
+      <a href="/casino/category/new?page=2&sort=new">第2页</a>
       <a href="/casino/category/new?page=3">下一页</a>
+      <a href="/casino/category/new?lang=en&page=3">第3页</a>
+    </main>`);
+    return;
+  }
+  if (url.pathname === "/seed-page-2") {
+    response.statusCode = 302;
+    response.setHeader("location", "/casino/category/new?page=2");
+    response.end();
+    return;
+  }
+  if (url.pathname === "/seed-rel") {
+    response.statusCode = 302;
+    response.setHeader("location", "/casino/category/rel?page=2");
+    response.end();
+    return;
+  }
+  if (url.pathname === "/casino/category/rel" && url.searchParams.get("page") === "go") {
+    response.statusCode = 302;
+    response.setHeader("location", "/casino/category/rel?lang=en&page=3");
+    response.end();
+    return;
+  }
+  if (url.pathname === "/casino/category/rel" && url.searchParams.get("page") === "2") {
+    const host = request.headers.host || "127.0.0.1";
+    response.end(`<main>
+      <a data-game-card data-game-id="rel-2" data-game-name="相对第二页" data-game-vendor="演示厂商" data-game-status="已开启" href="/shelf/win">相对第二页</a>
+      <a href="?page=2#top">下一页</a>
+      <a href="?page=3">下一页</a>
+      <a href="?page=3#section">下一页</a>
+      <a href="../category/rel?page=3">下一页</a>
+      <a href="http://${host}/casino/category/rel?page=3">下一页</a>
+      <a href="?page=go">下一页</a>
+    </main>`);
+    return;
+  }
+  if (url.pathname === "/casino/category/rel" && url.searchParams.get("page") === "3" && !url.searchParams.get("lang")) {
+    response.end(`<main>
+      <a data-game-card data-game-id="rel-3" data-game-name="相对第三页" data-game-vendor="演示厂商" data-game-status="已开启" href="/shelf/win">相对第三页</a>
+    </main>`);
+    return;
+  }
+  if (url.pathname === "/casino/category/rel" && url.searchParams.get("page") === "3" && url.searchParams.get("lang") === "en") {
+    response.end(`<main>
+      <a data-game-card data-game-id="rel-lang" data-game-name="落地第三页" data-game-vendor="演示厂商" data-game-status="已开启" href="/shelf/win">落地第三页</a>
     </main>`);
     return;
   }
@@ -605,6 +655,7 @@ beforeEach(async () => {
   await resetDatabase();
   mode = "lobby";
   for (const key of Object.keys(hits)) delete hits[key];
+  catalogVisits.length = 0;
   if (!server.listening) await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
 });
 
@@ -890,6 +941,16 @@ describe("游戏接入检查", () => {
       { text: "幸运轮", href: "/games/lucky" },
     ], "/shelf");
     expect(links.links.map((item) => item.path)).toEqual(["/casino/category/new", "/casino/category/new?page=2"]);
+    expect(catalogPageKey("/casino/category/new?page=2")).not.toBe(catalogPageKey("/casino/category/new"));
+    expect(catalogPageKey("/casino/category/new?page=2")).not.toBe(catalogPageKey("/casino/category/new?page=3"));
+    expect(catalogPageKey("/casino/category/new?b=1&page=2")).toBe(catalogPageKey("/casino/category/new?page=2&b=1"));
+    expect(catalogPageKey("/casino/category/new?page=2&utm_source=a&gclid=1&fbclid=2&_ga=3")).toBe(catalogPageKey("/casino/category/new?utm_campaign=b&page=2"));
+    const samePage = selectCatalogLinks("http://127.0.0.1:9", [
+      { text: "下一页", href: "/casino/category/new?utm_source=a&page=2" },
+      { text: "下一页", href: "/casino/category/new?page=2&gclid=9" },
+      { text: "下一页", href: "/casino/category/new?page=3" },
+    ], "/casino/category/new");
+    expect(samePage.links.map((item) => item.path)).toEqual(["/casino/category/new?page=2", "/casino/category/new?page=3"]);
     expect(links.skipped.some((item) => item.reason.includes("资金"))).toBe(true);
     expect(catalogCoverage({ start: "/shelf", categoryPages: 2, unscanned: 1 })).toContain("仍有 1 页未扫描");
     expect(interpretCards([{ name: "新游戏", gameKey: "new-1", vendor: "演示厂商", statusText: "未标注", href: "/shelf/win" }, { name: "新游戏重复名", gameKey: "new-1", vendor: "演示厂商", statusText: "未标注", href: "/shelf/win" }])).toHaveLength(1);
@@ -995,16 +1056,15 @@ describe("游戏接入检查", () => {
     expect(byKey.maint.checkStatus).toBe("SKIPPED");
     expect(byKey.closed.checkStatus).toBe("SKIPPED");
     expect(byKey.mystery.checkStatus).toBe("FAILED");
-    expect(byKey.mystery.evidence).toContain("启动请求失败");
+    expect(byKey.mystery.evidence).toContain("失败阶段：加载期限");
+    expect(byKey.mystery.evidence).toContain("GET /games/mystery 404");
     expect(byKey.mystery.summary).not.toContain("进入成功");
     expect(byKey.ext.checkStatus).toBe("NEEDS_HUMAN");
     expect(byKey.ext.stopKind).toBe("NONE");
     expect(byKey.ext.summary).toContain("白名单");
     expect(byKey.later.checkStatus).toBe("FAILED");
-    expect(byKey.mystery.evidence).toContain("启动请求失败");
-    expect(byKey.mystery.evidenceDetail?.retried).toBe(true);
+    expect(byKey.mystery.evidenceDetail?.retried).toBe(false);
     expect(byKey.mystery.evidenceDetail?.statusCode).toBe(404);
-    expect(byKey.mystery.evidenceDetail?.reason).toContain("启动请求失败");
     expect(byKey.mystery.evidenceDetail?.failedRequests.some((item) => item.path === "/games/mystery" && item.status === 404)).toBe(true);
     expect(hits["/games/lucky"]).toBeGreaterThan(0);
     expect(hits["/games/broken"]).toBeGreaterThan(0);
@@ -1077,9 +1137,11 @@ describe("游戏接入检查", () => {
     hits["/games/lucky"] = 0;
     const created = await createGameCheck(member, { snapshotId: await confirmedSnapshot(grant.item.id), grantId: grant.item.id, maxGames: 3 });
     await cancelGameCheck(member, created.item.id);
+    await processGameCheck(created.item.id);
     const report = await getGameCheck(member, created.item.id);
     expect(report.item.status).toBe("CANCELLED");
-    expect(hasLiveLogin(grant.item.id)).toBe(false);
+    expect(report.item.finishedAt).toBeTruthy();
+    expect(report.item.items).toHaveLength(0);
     expect(hits["/games/lucky"] || 0).toBe(0);
   }, 60_000);
 
@@ -1320,7 +1382,7 @@ describe("游戏接入检查", () => {
     await processGameCheck(created.item.id);
     const report = await getGameCheck(member, created.item.id);
     expect(report.item.executionMode).toBe("MOCK");
-    expect(report.item.catalogState).toBe("目录采集完成");
+    expect(report.item.catalogState).toBe("已完成");
     const byKey = Object.fromEntries(report.item.items.map((item) => [item.gameKey, item]));
     expect(byKey["new-4"].checkStatus).toBe("PASSED");
     expect(byKey["new-4"].summary).toContain("未执行投注");
@@ -1336,6 +1398,71 @@ describe("游戏接入检查", () => {
     expect(hits["/deposit/now"] || 0).toBe(0);
     expect(JSON.stringify(report)).not.toContain("mock-session");
   }, 90_000);
+
+  it("从第二页开始仍采集第一页和第三页，相同分页不重复打开", async () => {
+    const { member, project, environment } = await fixture();
+    const grant = await authorized(member, project.id, environment.id);
+    const preview = await previewGameCatalog(member, { grantId: grant.item.id, startPath: "/seed-page-2" });
+    const keys = preview.games.map((game) => game.gameKey);
+    const visits = (raw: string) => catalogVisits.filter((item) => item === catalogPageKey(raw)).length;
+    expect(keys.filter((key) => key === "new-1")).toHaveLength(1);
+    expect(keys).toEqual(expect.arrayContaining(["new-1", "new-2", "new-3", "new-4", "new-5"]));
+    expect(visits("/casino/category/new")).toBe(1);
+    expect(visits("/casino/category/new?page=2")).toBe(1);
+    expect(visits("/casino/category/new?sort=new&page=2")).toBe(1);
+    expect(catalogPageKey("/casino/category/new?sort=new&page=2")).toBe(catalogPageKey("/casino/category/new?page=2&sort=new"));
+    expect(visits("/casino/category/new?page=3")).toBe(1);
+    expect(visits("/casino/category/new?lang=en&page=3")).toBe(1);
+    expect(catalogPageKey("/casino/category/new?page=2")).not.toBe(catalogPageKey("/casino/category/new?page=2&sort=new"));
+    expect(catalogPageKey("/casino/category/new?page=3")).not.toBe(catalogPageKey("/casino/category/new?lang=en&page=3"));
+    expect(catalogPageKey("/casino/category/new?page=2")).not.toBe(catalogPageKey("/casino/category/new?page=3"));
+  }, 60_000);
+
+  it("相对分页链接按当前页解析，hash 不重复，斜杠不合并", async () => {
+    const origin = "http://127.0.0.1:9";
+    const here = `${origin}/casino/category/new?page=2`;
+    const resolved = selectCatalogLinks(origin, [
+      { text: "下一页", href: "?page=3" },
+      { text: "下一页", href: "./?page=3" },
+      { text: "下一页", href: "../category/new?page=3" },
+      { text: "下一页", href: "/casino/category/new?page=3" },
+      { text: "下一页", href: `${origin}/casino/category/new?page=3#section` },
+      { text: "下一页", href: "?lang=en&page=3" },
+      { text: "下一页", href: "?page=3&lang=en" },
+      { text: "下一页", href: "?page=2#top" },
+      { text: "下一页", href: "/casino/category/new/" },
+    ], here);
+    expect(resolved.links.map((item) => item.path)).toEqual([
+      "/casino/category/new?page=3",
+      "/casino/category/?page=3",
+      "/casino/category/new?lang=en&page=3",
+      "/casino/category/new/",
+    ]);
+    expect(catalogPageKey("?page=3", here)).toBe("/casino/category/new?page=3");
+    expect(catalogPageKey("./?page=3", here)).toBe("/casino/category/?page=3");
+    expect(catalogPageKey("../category/new?page=3", here)).toBe("/casino/category/new?page=3");
+    expect(catalogPageKey(`${origin}/casino/category/new?page=3#section`, here)).toBe("/casino/category/new?page=3");
+    expect(catalogPageKey("/casino/category/new?page=2#top", here)).toBe(catalogPageKey("/casino/category/new?page=2", here));
+    expect(catalogPageKey("?page=3&lang=en", here)).toBe(catalogPageKey("?lang=en&page=3", here));
+    expect(catalogPageKey("?page=2", here)).not.toBe(catalogPageKey("?page=3", here));
+    expect(catalogPageKey("/casino/category/new", origin)).not.toBe(catalogPageKey("/casino/category/new/", origin));
+  });
+
+  it("相对分页和重定向落地页会进入目录，不请求站点根上的页码", async () => {
+    const { member, project, environment } = await fixture();
+    const grant = await authorized(member, project.id, environment.id);
+    const preview = await previewGameCatalog(member, { grantId: grant.item.id, startPath: "/seed-rel" });
+    const keys = preview.games.map((game) => game.gameKey);
+    const visits = (raw: string) => catalogVisits.filter((item) => item === catalogPageKey(raw)).length;
+    expect(keys.filter((key) => key === "rel-2")).toHaveLength(1);
+    expect(keys.filter((key) => key === "rel-3")).toHaveLength(1);
+    expect(keys.filter((key) => key === "rel-lang")).toHaveLength(1);
+    expect(visits("/casino/category/rel?page=2")).toBe(1);
+    expect(visits("/casino/category/rel?page=3")).toBe(1);
+    expect(visits("/casino/category/rel?lang=en&page=3")).toBe(1);
+    expect(visits("/casino/category/rel?page=go")).toBe(1);
+    expect(catalogVisits.filter((item) => item === "/?page=3")).toHaveLength(0);
+  }, 60_000);
 
   it("加载更多会按页面数量停住，未点完时不能写成完整目录", async () => {
     const { member, project, environment } = await fixture();

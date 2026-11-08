@@ -1,7 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { artifactDir } from "@/lib/config";
-import { assessLaunchSignals, canLaunchGame, capWait, cardFromGameLink, catalogAdvance, catalogCoverage, catalogFailureReason, decideHref, formatCatalogAmount, formatCheckEvidence, gameCheckLimits, GAME_CHECK_LIMITS, interpretRecordedCards, isAllowedGameHost, judgeEntry, listedCatalogStatus, observationFromUrl, parseCatalogProgress, pendingHostObservation, sampleCardsPerVendor, selectCatalogLinks, skipReason, countCards, unclassifiedCards, type CatalogStatus, type CheckEvidence, type GameCard, type ObservedRequest, type RawGameCard, type RequestPhase, type SurfaceCard } from "@/lib/game-catalog";
+import { assessLaunchSignals, canLaunchGame, capWait, cardFromGameLink, catalogAdvance, catalogCoverage, catalogFailureReason, catalogPageKey, decideHref, formatCatalogAmount, formatCheckEvidence, gameCheckLimits, GAME_CHECK_LIMITS, interpretRecordedCards, isAllowedGameHost, judgeEntry, listedCatalogStatus, observationFromUrl, parseCatalogProgress, pendingHostObservation, sampleCardsPerVendor, selectCatalogLinks, skipReason, countCards, unclassifiedCards, type CatalogStatus, type CheckEvidence, type GameCard, type ObservedRequest, type RawGameCard, type RequestPhase, type SurfaceCard } from "@/lib/game-catalog";
 import { nextFrameEvents, observeGame, type FrameMarks } from "@/lib/observe-log";
 import { loadGameCatalog } from "@/lib/game-list-sync";
 import { buildApiGameCatalog, isCasinoCatalogPath } from "@/runner/api-catalog";
@@ -385,7 +385,7 @@ async function ensureCatalog(page: import("playwright").Page, origin: string, st
   }
   const opened = await openCatalog(page, origin, startPath, pathname.startsWith("/casino/") ? 8_000 : gameCheckLimits().recoverMs);
   if (!opened && (await isCatalogReady(page, origin, startPath) || usableCasinoCatalog(page, pathname))) return "";
-  if (sameCatalog(page, origin, pathname)) {
+  if (sameCatalog(page, origin, startPath)) {
     const recovered = await recoverToCatalog(page, origin, startPath);
     if (recovered.ok) return "";
     return recovered.reason;
@@ -526,11 +526,11 @@ async function isCatalogReady(page: import("playwright").Page, origin: string, s
   let expected = "";
   try {
     current = new URL(page.url());
-    expected = new URL(startPath, origin).pathname;
+    expected = catalogPageKey(startPath, origin);
   } catch {
     return false;
   }
-  if (current.origin !== origin || current.pathname !== expected) return false;
+  if (current.origin !== origin || catalogPageKey(`${current.pathname}${current.search}`, origin) !== expected) return false;
   const covered = await page.evaluate(() => {
     const viewW = window.innerWidth || 1;
     const viewH = window.innerHeight || 1;
@@ -622,12 +622,13 @@ async function openCatalog(page: import("playwright").Page, origin: string, star
     return "目录页面不合法";
   }
   if (catalog.origin !== origin) return "目录页面不在授权站点内";
-  if (sameCatalog(page, origin, catalog.pathname)) return "";
+  const target = `${catalog.pathname}${catalog.search}`;
+  if (sameCatalog(page, origin, target)) return "";
   try {
     await page.goto(catalog.toString(), { waitUntil: "domcontentloaded", timeout: timeoutMs });
     await page.waitForLoadState("load", { timeout: 2000 }).catch(() => undefined);
   } catch {
-    if (sameCatalog(page, origin, catalog.pathname)) return "";
+    if (sameCatalog(page, origin, target)) return "";
     return "目录页没有打开";
   }
   try {
@@ -638,10 +639,10 @@ async function openCatalog(page: import("playwright").Page, origin: string, star
   return "";
 }
 
-function sameCatalog(page: import("playwright").Page, origin: string, pathname: string) {
+function sameCatalog(page: import("playwright").Page, origin: string, target: string) {
   try {
     const current = new URL(page.url());
-    return current.origin === origin && current.pathname === pathname;
+    return current.origin === origin && catalogPageKey(`${current.pathname}${current.search}`, origin) === catalogPageKey(target, origin);
   } catch {
     return false;
   }
@@ -858,7 +859,8 @@ async function expandCatalog(
 ) {
   const limits = gameCheckLimits();
   const started = Date.now();
-  const startPath = safePath(page.url());
+  const pageKey = (raw: string) => catalogPageKey(raw, origin);
+  const startPath = pageKey(page.url());
   const scanned = [startPath];
   const seen = new Set(scanned);
   const queue: Array<{ path: string; depth: number }> = [];
@@ -872,18 +874,19 @@ async function expandCatalog(
   const enqueue = async (depth: number) => {
     const anchors = await readAnchors(page, 40);
     truncated = truncated || anchors.truncated;
-    const selected = selectCatalogLinks(origin, anchors.items, safePath(page.url()));
+    const selected = selectCatalogLinks(origin, anchors.items, page.url());
     for (const item of selected.skipped) {
       if (!skipped.some((row) => row.path === item.path)) skipped.push(item);
     }
     for (const link of selected.links) {
-      if (seen.has(link.path) || queue.some((item) => item.path === link.path)) continue;
+      const linkKey = pageKey(link.path);
+      if (seen.has(linkKey) || queue.some((item) => item.path === linkKey)) continue;
       if (depth > limits.maxCatalogDepth || scanned.length + queue.length >= limits.maxCatalogPages) {
-        held.add(link.path);
+        held.add(linkKey);
         continue;
       }
-      held.delete(link.path);
-      queue.push({ path: link.path, depth });
+      held.delete(linkKey);
+      queue.push({ path: linkKey, depth });
     }
   };
   await enqueue(1);
@@ -894,8 +897,11 @@ async function expandCatalog(
     seen.add(next.path);
     const opened = await openCatalog(page, origin, next.path);
     if (opened) continue;
-    scanned.push(safePath(page.url()));
-    if (safePath(page.url()).includes("/category/")) categoryPages += 1;
+    const landed = pageKey(page.url());
+    seen.add(landed);
+    if (scanned.includes(landed)) continue;
+    scanned.push(landed);
+    if (landed.split("?")[0].includes("/category/")) categoryPages += 1;
     const more = await collectCards(page, origin, selector, 0);
     loadMore += more.loadMore;
     progress = {

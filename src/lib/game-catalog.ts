@@ -198,21 +198,53 @@ export function vendorRuleCovers(ruleVendor: string, cardVendor: string) {
 
 const MONEY_LABEL = /存款|提款|提现|充值|下注|投注|领取/;
 
+/** utm_* 是投放来源，gclid 是 Google 点击标识，fbclid 是 Facebook 点击标识，_ga 是 Analytics 客户端标识。它们不区分目录页。page、category 等业务参数保留。 */
+function isCatalogTrackingParam(name: string) {
+  const key = name.toLowerCase();
+  return key.startsWith("utm_") || key === "gclid" || key === "fbclid" || key === "_ga";
+}
+
+/** 路径加查询一起比较。第二参是解析基准，可以是源站，也可以是当前页完整地址。参数按键排序。hash 不参与比较。尾部斜杠保留，不与无斜杠地址合并。 */
+export function catalogPageKey(raw: string, base = "http://local") {
+  let url: URL;
+  try {
+    url = new URL(raw, base);
+  } catch {
+    return raw.split("#")[0];
+  }
+  const entries = [...url.searchParams.entries()].filter(([key]) => !isCatalogTrackingParam(key));
+  entries.sort((left, right) => left[0] === right[0] ? left[1].localeCompare(right[1]) : left[0].localeCompare(right[0]));
+  const params = new URLSearchParams();
+  for (const [key, value] of entries) params.append(key, value);
+  const search = params.toString();
+  return search ? `${url.pathname}?${search}` : url.pathname || "/";
+}
+
+function resolutionBase(currentPath: string, origin: string) {
+  try {
+    return new URL(currentPath, origin).toString();
+  } catch {
+    return origin;
+  }
+}
+
 export function selectCatalogLinks(origin: string, anchors: Array<{ text?: string; href?: string }>, currentPath: string) {
   const links: Array<{ path: string; kind: "category" | "page" | "more"; text: string }> = [];
   const skipped: Array<{ path: string; reason: string }> = [];
   const seen = new Set<string>();
+  const base = resolutionBase(currentPath, origin);
   for (const item of anchors) {
     const text = String(item.text || "").replace(/\s+/g, " ").trim();
-    const decision = decideHref(origin, String(item.href || ""));
+    const decision = decideHref(origin, String(item.href || ""), base);
     if (decision.kind === "unsafe" || MONEY_LABEL.test(text)) {
       const path = decision.kind === "same" ? `${decision.url.pathname}${decision.url.search}` : String(item.href || "").split("?")[0].slice(0, 80);
       if (path) skipped.push({ path, reason: "资金或活动入口，未进入" });
       continue;
     }
     if (decision.kind !== "same") continue;
-    const path = `${decision.url.pathname}${decision.url.search}`;
-    if (!path || path === currentPath || seen.has(path)) continue;
+    const path = catalogPageKey(`${decision.url.pathname}${decision.url.search}`, base);
+    const here = catalogPageKey(currentPath, base);
+    if (!path || path === here || seen.has(path)) continue;
     const kind = catalogLinkKind(text, path);
     if (!kind) continue;
     seen.add(path);
@@ -303,12 +335,12 @@ export function isAllowedGameHost(host: string) {
   return allowedGameHosts().some((item) => item === value || item === hostname);
 }
 
-export function decideHref(origin: string, href: string): HrefDecision {
+export function decideHref(origin: string, href: string, base = origin): HrefDecision {
   const text = href.trim();
   if (!text || text.startsWith("javascript:") || text.startsWith("data:")) return { kind: "invalid" };
   let url: URL;
   try {
-    url = new URL(text, origin);
+    url = new URL(text, base);
   } catch {
     return { kind: "invalid" };
   }
