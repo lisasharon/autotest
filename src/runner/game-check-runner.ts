@@ -329,6 +329,9 @@ export async function runGameCheck(input: {
   if (catalogBlocked && launched === 0) {
     return attachPlan(finishBatch(pack("FAILED", "NONE", `${catalogBlocked}。授权浏览器没有打开游戏目录，所以没有点击游戏卡片。`, items, queue, sampledNotice, read.diagnostics, false, seen), { ...progress, resume: false }));
   }
+  if (catalogBlocked) {
+    return attachPlan(finishBatch(pack("NEEDS_HUMAN", "NONE", `页面没有在期限内回到目录，已停止继续点击。${catalogBlocked}`, items, queue, sampledNotice, read.diagnostics, false, seen), { ...progress, resume: false }));
+  }
   if (hold) {
     const kind = hold === "auth" ? "AUTH" : hold === "challenge" ? "CHALLENGE" : "NONE";
     return attachPlan({ ...finishBatch(pack("NEEDS_HUMAN", kind, stopMessage, items, queue, sampledNotice, read.diagnostics, false, seen), { ...progress, resume: false }), hold });
@@ -531,7 +534,7 @@ async function isCatalogReady(page: import("playwright").Page, origin: string, s
     return false;
   }
   if (current.origin !== origin || catalogPageKey(`${current.pathname}${current.search}`, origin) !== expected) return false;
-  const covered = await page.evaluate(() => {
+  const covered = await within(1_500, page.evaluate(() => {
     const viewW = window.innerWidth || 1;
     const viewH = window.innerHeight || 1;
     return Array.from(document.querySelectorAll("iframe")).some((node) => {
@@ -540,7 +543,7 @@ async function isCatalogReady(page: import("playwright").Page, origin: string, s
       if (style.display === "none" || style.visibility === "hidden") return false;
       return box.width >= viewW * 0.55 && box.height >= viewH * 0.45;
     });
-  }).catch(() => false);
+  }), false);
   return !covered;
 }
 
@@ -556,7 +559,7 @@ async function recoverToCatalog(page: import("playwright").Page, origin: string,
   const deadline = Date.now() + gameCheckLimits().recoverMs;
   const label = await markCloseControl(page);
   if (label) {
-    await page.locator("[data-autotest-close='1']").first().click({ timeout: 3000, noWaitAfter: true }).catch(() => undefined);
+    await within(3_500, page.locator("[data-autotest-close='1']").first().click({ timeout: 3000, noWaitAfter: true }).then(() => undefined, () => undefined), undefined);
     const settle = Math.min(deadline, Date.now() + 800);
     while (Date.now() < settle) {
       if (page.isClosed()) return { ok: false, reason: "授权页面已关闭，巡检已暂停，等待重新授权。" };
@@ -581,7 +584,7 @@ async function recoverToCatalog(page: import("playwright").Page, origin: string,
 }
 
 async function markCloseControl(page: import("playwright").Page) {
-  return page.evaluate(() => {
+  return within(1_500, page.evaluate(() => {
     const words = new Set(["关闭", "返回", "退出", "关闭游戏"]);
     const nodes = Array.from(document.querySelectorAll("button, [role='button'], a"));
     const hit = nodes.find((node) => {
@@ -593,11 +596,11 @@ async function markCloseControl(page: import("playwright").Page) {
     if (!hit) return "";
     hit.setAttribute("data-autotest-close", "1");
     return (hit.innerText || hit.getAttribute("aria-label") || hit.getAttribute("title") || "").replace(/\s+/g, " ").trim().slice(0, 20);
-  }).catch(() => "");
+  }), "");
 }
 
 async function clickCatalogLink(page: import("playwright").Page, startPath: string) {
-  const href = await page.evaluate((expected) => {
+  const href = await within(1_500, page.evaluate((expected) => {
     document.querySelectorAll("[data-autotest-back]").forEach((node) => node.removeAttribute("data-autotest-back"));
     const target = expected.split("?")[0];
     const anchors = Array.from(document.querySelectorAll("a[href]"));
@@ -608,9 +611,9 @@ async function clickCatalogLink(page: import("playwright").Page, startPath: stri
     if (!hit) return "";
     hit.setAttribute("data-autotest-back", "1");
     return (hit.getAttribute("href") || "").split("?")[0];
-  }, startPath).catch(() => "");
+  }, startPath), "");
   if (!href) return false;
-  await page.locator("[data-autotest-back='1']").first().click({ timeout: 3000, noWaitAfter: true }).catch(() => undefined);
+  await within(3_500, page.locator("[data-autotest-back='1']").first().click({ timeout: 3000, noWaitAfter: true }).then(() => undefined, () => undefined), undefined);
   return true;
 }
 
@@ -624,13 +627,12 @@ async function openCatalog(page: import("playwright").Page, origin: string, star
   if (catalog.origin !== origin) return "目录页面不在授权站点内";
   const target = `${catalog.pathname}${catalog.search}`;
   if (sameCatalog(page, origin, target)) return "";
-  try {
-    await page.goto(catalog.toString(), { waitUntil: "domcontentloaded", timeout: timeoutMs });
-    await page.waitForLoadState("load", { timeout: 2000 }).catch(() => undefined);
-  } catch {
+  const moved = await within(timeoutMs + 300, page.goto(catalog.toString(), { waitUntil: "domcontentloaded", timeout: timeoutMs }).then(() => true, () => false), false);
+  if (!moved) {
     if (sameCatalog(page, origin, target)) return "";
     return "目录页没有打开";
   }
+  await within(2_000, page.waitForLoadState("load", { timeout: 2000 }).then(() => undefined, () => undefined), undefined);
   try {
     if (new URL(page.url()).origin !== origin) return "目录页离开了授权站点，已停止";
   } catch {
@@ -1082,7 +1084,7 @@ export async function observeSampleGame(input: {
 
 export async function readPageSnapshot(page: import("playwright").Page): Promise<PageSnapshot> {
   const pathName = safePath(page.url());
-  const detail = await page.evaluate(() => {
+  const detail = await within(1_500, page.evaluate(() => {
     const nodes = Array.from(document.querySelectorAll("canvas, iframe, h1, h2, [data-game-ready], [data-game-error], [data-game-stage]")).slice(0, 20).map((node) => {
       const element = node as HTMLElement;
       const box = element.getBoundingClientRect();
@@ -1099,7 +1101,7 @@ export async function readPageSnapshot(page: import("playwright").Page): Promise
       textSample: (document.body?.innerText || "").replace(/\s+/g, " ").trim().slice(0, 240),
       nodes,
     };
-  }).catch(() => ({ title: "", textSample: "", nodes: [] }));
+  }), { title: "", textSample: "", nodes: [] });
   return { path: pathName, ...detail };
 }
 
@@ -1117,7 +1119,7 @@ export function isContinueControl(label: string) {
 async function findContinueOverlay(page: import("playwright").Page) {
   for (const frame of page.frames()) {
     const button = frame.getByRole("button", { name: CONTINUE_LABEL }).first();
-    const visible = await button.isVisible({ timeout: 250 }).catch(() => false);
+    const visible = await within(400, button.isVisible({ timeout: 250 }).then((value) => value, () => false), false);
     if (!visible) continue;
     const text = (await button.innerText({ timeout: 300 }).catch(() => "")).replace(/\s+/g, " ").trim();
     const aria = ((await button.getAttribute("aria-label").catch(() => "")) || "").replace(/\s+/g, " ").trim();
@@ -1211,6 +1213,22 @@ function cardConfirms(card: Pick<GameCard, "gameKey" | "name" | "href">, href: s
 
 function isGameRoute(path: string) {
   return /\/game\/[^/?#]+/.test(path.split("?")[0]);
+}
+
+function within<T>(ms: number, work: Promise<T>, fallback: T): Promise<T> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(fallback), ms);
+    work.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      () => {
+        clearTimeout(timer);
+        resolve(fallback);
+      },
+    );
+  });
 }
 
 export const SITE_LEAVE_STABLE_MS = 1_500;
@@ -1711,35 +1729,40 @@ async function clickAndJudge(
       return { ...baseItem(card), checkStatus: "FAILED", durationMs: Math.min(budget, elapsed()), summary: unresolved.summary, screenshotPath: paint.path, entryPath: route.game || snapshot.path, pageTitle: snapshot.title, evidence: formatCheckEvidence(detail), evidenceDetail: detail, network };
     };
     return await new Promise<GameCheckDraft>((resolve, reject) => {
+      let settled = false;
+      const finish = (value: GameCheckDraft) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        resolve(value);
+      };
       timer = setTimeout(() => {
-        const where = isGameRoute(route.current) ? `判定时游戏路由仍打开：${route.current}。尚未恢复目录。` : "";
-        void lookAtScreen(true, true, true).then(async (paint) => {
-          const overlay = await findContinueOverlay(surfacePage).catch(() => "absent" as const);
+        void (async () => {
+          const where = isGameRoute(route.current) ? `判定时游戏路由仍打开：${route.current}。尚未恢复目录。` : "";
+          const paint = await within(2_000, lookAtScreen(true, true, true), { meaningful: false, flat: true, path: "", note: "截图没有在期限内返回。" });
+          if (settled) return;
+          const overlay = await within(800, findContinueOverlay(surfacePage).then((value) => value, () => "absent" as const), "absent" as const);
+          if (settled) return;
           if (overlay === "visible") {
             const detail = evidenceDetail({ reason: `期限到达时仍看到继续或开始覆盖层。没有自动点击。${where}`, network, consoleErrors, stage: "等待继续" });
-            resolve({ ...baseItem(card), checkStatus: "NEEDS_HUMAN", durationMs: budget, summary: "游戏已加载，等待继续确认", screenshotPath: paint.path, entryPath: route.game || route.current, evidence: formatCheckEvidence(detail), evidenceDetail: detail, network });
+            finish({ ...baseItem(card), checkStatus: "NEEDS_HUMAN", durationMs: budget, summary: "游戏已加载，等待继续确认", screenshotPath: paint.path, entryPath: route.game || route.current, evidence: formatCheckEvidence(detail), evidenceDetail: detail, network });
             return;
           }
-          if (decisionAllowsPass(paint)) {
-            const detail = evidenceDetail({ reason: `游戏主体已就绪：期限前最后一次游戏画面截图有实际内容。没有点击继续、下注或旋转。${where}`, network, consoleErrors, stage: "游戏主体" });
-            emitSignals(true, budget, route.game || route.current);
-            resolve({ ...baseItem(card), checkStatus: "PASSED", durationMs: budget, summary: "进入成功，未执行投注", screenshotPath: paint.path, entryPath: route.game || route.current, evidence: formatCheckEvidence(detail), evidenceDetail: detail, network });
-            return;
-          }
-          const unresolved = unresolvedLaunchStatus({ iframeVisible: sawIframe, paintFlat: paint.flat, readable: Boolean(paint.path) });
+          const unresolved = unresolvedLaunchStatus({ iframeVisible: sawIframe, paintFlat: paint.flat || !paint.path, readable: Boolean(paint.path) });
           const reason = unresolved.checkStatus === "NEEDS_HUMAN"
-            ? `${unresolved.summary}。没有把 iframe 出现或 load 当成游戏主体。没有点击继续、下注或旋转。${where}`
+            ? `${unresolved.summary}。没有把加载画面或 iframe 当成游戏主体。没有点击继续、下注或旋转。${where}`
             : `已到单款加载期限，仍不能确认游戏主体，记为加载超时/待确认。${where}`;
           const detail = evidenceDetail({ reason, network, consoleErrors, stage: unresolved.checkStatus === "NEEDS_HUMAN" ? "可投注确认" : "加载期限" });
           if (unresolved.checkStatus === "FAILED") logTimeout(budget, route.game || route.current);
-          resolve({ ...baseItem(card), checkStatus: unresolved.checkStatus, durationMs: budget, summary: unresolved.summary, screenshotPath: paint.path, entryPath: route.game || route.current, evidence: formatCheckEvidence(detail), evidenceDetail: detail, network });
-        }, () => {
-          const unresolved = unresolvedLaunchStatus({ iframeVisible: sawIframe, paintFlat: shots.kept.flat, readable: Boolean(shots.kept.path) });
-          const detail = evidenceDetail({ reason: `${unresolved.summary}。${where}`, network, consoleErrors, stage: "加载期限" });
-          resolve({ ...baseItem(card), checkStatus: unresolved.checkStatus, durationMs: budget, summary: unresolved.summary, screenshotPath: shots.kept.path, entryPath: route.game || route.current, evidence: formatCheckEvidence(detail), evidenceDetail: detail, network });
-        });
+          finish({ ...baseItem(card), checkStatus: unresolved.checkStatus, durationMs: budget, summary: unresolved.summary, screenshotPath: paint.path, entryPath: route.game || route.current, evidence: formatCheckEvidence(detail), evidenceDetail: detail, network });
+        })();
       }, budget + 1_500);
-      observe().then(resolve, reject);
+      observe().then(finish, (error) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        reject(error);
+      });
     });
   } catch (error) {
     const message = redactText(error instanceof Error ? error.message : "检查这一款时出现异常").replace(/\s+/g, " ").slice(0, 160);
@@ -1778,7 +1801,7 @@ export async function closeStrayGamePages(page: import("playwright").Page) {
 }
 
 async function readLaunchSurface(page: import("playwright").Page) {
-  return page.evaluate(() => {
+  return within(1_500, page.evaluate(() => {
     const text = (document.body?.innerText || "").replace(/\s+/g, " ").trim().slice(0, 400);
     const title = document.title.slice(0, 120);
     const sized = (node: Element) => {
@@ -1794,7 +1817,7 @@ async function readLaunchSurface(page: import("playwright").Page) {
       return image.complete && image.naturalWidth === 0 && box.width >= 16 && box.height >= 16 && Boolean(image.currentSrc || image.getAttribute("src"));
     });
     return { text, title, visibleSurface, iframeVisible, brokenMedia };
-  }).catch(() => ({ text: "", title: "", visibleSurface: false, iframeVisible: false, brokenMedia: false }));
+  }), { text: "", title: "", visibleSurface: false, iframeVisible: false, brokenMedia: false });
 }
 
 async function samplePaint(page: import("playwright").Page, taskId: string, key: string, timeout: number, allowPage = false) {
@@ -1915,12 +1938,12 @@ async function captureViewport(page: import("playwright").Page, taskId: string, 
   const unread: VisionJudgement = { blank: true, entryOpened: false, uiRendered: false, betExecuted: false, needsHuman: true, reason: "截图像素无法读取，不能判断画面。", provider: "local-pixel" };
   try {
     const nodes = page.locator("canvas, iframe");
-    const count = Math.min(await nodes.count().catch(() => 0), 8);
+    const count = Math.min(await within(timeoutMs + 200, nodes.count().then((value) => value, () => 0), 0), 8);
     let target = nodes.first();
     let best = 0;
     let found = false;
     for (let index = 0; index < count; index += 1) {
-      const box = await nodes.nth(index).boundingBox().catch(() => null);
+      const box = await within(timeoutMs + 200, nodes.nth(index).boundingBox().then((value) => value, () => null), null);
       if (!box || box.width < 160 || box.height < 120) continue;
       const area = box.width * box.height;
       if (area <= best) continue;
@@ -1929,9 +1952,9 @@ async function captureViewport(page: import("playwright").Page, taskId: string, 
       found = true;
     }
     const options = { timeout: timeoutMs, animations: "disabled" as const };
-    const shot = found
-      ? await target.screenshot(options).catch(() => surfaceOnly ? Buffer.alloc(0) : page.screenshot(options))
-      : surfaceOnly ? Buffer.alloc(0) : await page.screenshot(options);
+    const empty = Buffer.alloc(0);
+    const primary = found ? await within(timeoutMs + 400, target.screenshot(options).then((value) => value, () => empty), empty) : empty;
+    const shot = primary.byteLength > 0 || surfaceOnly ? primary : await within(timeoutMs + 400, page.screenshot(options).then((value) => value, () => empty), empty);
     const judgment = await judgeGameScreenshot(shot);
     if (shot.byteLength > 500_000) return { path: "", note: "截图过大，未保存。", judgment, bytes: shot };
     const relative = path.join("game-checks", taskId, `${safeFile(key)}.png`);

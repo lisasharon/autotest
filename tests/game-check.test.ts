@@ -4,7 +4,7 @@ import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
-import { assessLaunchSignals, canLaunchGame, capWait, cardFromGameLink, cardsFromVisible, catalogAdvance, catalogCoverage, catalogFailureReason, catalogPageKey, classifyCatalogStatus, classifySurfaceCard, clampGameCount, decideHref, formatCatalogAmount, formatCheckEvidence, gameCheckLimits, interpretCards, isAllowedGameHost, judgeEntry, observationFromUrl, parseCatalogProgress, parsePatrolOptions, requestGroup, requestPurpose, sampleCardsPerVendor, selectCatalogLinks, vendorRuleCovers, type CheckEvidence } from "@/lib/game-catalog";
+import { assessLaunchSignals, canLaunchGame, capWait, cardFromGameLink, cardsFromVisible, catalogAdvance, catalogCoverage, catalogFailureReason, catalogPageKey, classifyCatalogStatus, classifySurfaceCard, clampGameCount, decideHref, formatCatalogAmount, formatCheckEvidence, gameCheckLimits, gameCheckStallLimitMs, interpretCards, isAllowedGameHost, judgeEntry, observationFromUrl, parseCatalogProgress, parsePatrolOptions, requestGroup, requestPurpose, sampleCardsPerVendor, selectCatalogLinks, vendorRuleCovers, type CheckEvidence } from "@/lib/game-catalog";
 import { assessLaunchTeaching, suggestEntryLocator } from "@/lib/game-criteria";
 import { accumulatePages, catalogIntegrity, catalogSnapshotFile, catalogSummary, confirmAccumulatedList, confirmEmptyCategory, decideCatalogDepth, frontPageListKey, isLobbyFrontPage, loadMoreBudget, menuReport, providerCodesFromAnchors, readFrontPageList, reconcileCatalog, type GameCatalogFile } from "@/lib/game-list-sync";
 import { assertNoCoordinateRule, buildSurfaceReport, classifyControl, redactSurfaceText } from "@/lib/game-surface";
@@ -14,8 +14,9 @@ import { classifyDisplayedResult, gameRowId, gamesToTsv, parseDiscoveryCommand, 
 import { decryptLoginState } from "@/lib/login-grant-crypto";
 import { prisma, type AppUser } from "@/lib/prisma";
 import { applyLoginWaitIfDue, authorizeManualLogin, beginManualLogin, closeLiveLogins, closeOwnedBrowser, completeLoopbackLoginForTest, describeGrantSession, hasLiveLogin, liveSession, parkLiveForTest, reconnectOwnedLogin, restoreLiveForTest, revokeManualLogin, touchGrantClock } from "@/runner/game-login";
-import { decisionAllowsPass, isContinueControl, PAINT_GAP_MS, SHOTS_PER_GAME, shouldCaptureShot, shouldRecordSiteLeave, siteLeaveNeedsReview, unresolvedLaunchStatus } from "@/runner/game-check-runner";
-import { batchBlockedReason, cancelGameCheck, confirmGameCriterion, confirmGameSurface, confirmUnknownGame, correctCatalogCard, createGameCheck, editTeachingRecord, finishGameTeaching, getGameCheck, listGameChecks, listTeachingState, observeGameSample, previewCriterionMatch, previewGameCatalog, processGameCheck, queryGameDiscovery, startGameTeaching } from "@/server/game-check";
+import { decisionAllowsPass, isContinueControl, PAINT_GAP_MS, readPageSnapshot, SHOTS_PER_GAME, shouldCaptureShot, shouldRecordSiteLeave, siteLeaveNeedsReview, unresolvedLaunchStatus } from "@/runner/game-check-runner";
+import { batchBlockedReason, cancelGameCheck, confirmGameCriterion, confirmGameSurface, confirmUnknownGame, correctCatalogCard, createGameCheck, createManualDraft, deleteTeachingRecord, editTeachingRecord, finishGameTeaching, getGameCheck, listGameChecks, listTeachingState, observeGameSample, previewCriterionMatch, previewGameCatalog, processGameCheck, queryGameDiscovery, startGameTeaching } from "@/server/game-check";
+import { saveObservedRule } from "@/server/game-parser";
 import { createUser, resetDatabase } from "./helpers";
 
 const hits: Record<string, number> = {};
@@ -704,7 +705,7 @@ async function authorized(user: AppUser, projectId: string, environmentId: strin
 }
 
 describe("游戏接入检查", () => {
-  it("按页面标记分类，不把资金路径或外链当成可打开游戏", () => {
+  it("按页面标记分类，不把资金路径或外链当成可打开游戏", async () => {
     expect(classifyCatalogStatus("已开启")).toBe("OPEN");
     expect(classifyCatalogStatus("正常")).toBe("OPEN");
     expect(classifyCatalogStatus("维护中")).toBe("MAINTENANCE");
@@ -752,6 +753,14 @@ describe("游戏接入检查", () => {
     expect(unresolvedLaunchStatus({ iframeVisible: true, paintFlat: true, readable: true })).toMatchObject({ checkStatus: "FAILED", summary: "加载超时/待确认" });
     expect(unresolvedLaunchStatus({ iframeVisible: true, paintFlat: false, readable: false }).summary).toContain("游戏入口已打开");
     expect(unresolvedLaunchStatus({ iframeVisible: false, paintFlat: false, readable: true }).summary).toBe("加载超时/待确认");
+    const stallBase = gameCheckLimits().perGameMs + gameCheckLimits().recoverMs + 20_000;
+    expect(gameCheckStallLimitMs()).toBe(stallBase);
+    expect(gameCheckStallLimitMs(120_000)).toBe(120_000 + gameCheckLimits().recoverMs + 20_000);
+    expect(gameCheckStallLimitMs(1_000)).toBe(stallBase);
+    const hungAt = Date.now();
+    const hungSnapshot = await readPageSnapshot({ url: () => "https://example.test/casino/game/1", evaluate: () => new Promise(() => undefined) } as never);
+    expect(Date.now() - hungAt).toBeLessThan(2_500);
+    expect(hungSnapshot).toMatchObject({ path: "/casino/game/1", title: "", textSample: "", nodes: [] });
     expect(isContinueControl("继续")).toBe(true);
     expect(isContinueControl("Continue")).toBe(true);
     expect(isContinueControl("Don't show next time")).toBe(false);
@@ -1265,6 +1274,31 @@ describe("游戏接入检查", () => {
     expect(JSON.stringify(reread)).not.toContain("secret-value");
     expect(JSON.stringify(reread)).not.toContain("cookie");
   }, 60_000);
+
+  it("删除示教记录后历史不再显示，已确认规则仍保留", async () => {
+    const { member, outsider, project, environment } = await fixture();
+    const created = await createManualDraft(member, { projectId: project.id, environmentId: environment.id });
+    await saveObservedRule(member, {
+      projectId: project.id,
+      environmentId: environment.id,
+      candidate: {
+        vendor: "Acme",
+        gameType: "slot",
+        sampleName: "样本",
+        reliable: true,
+        success: [{ id: "canvas", status: "已观察" }, { id: "title", status: "已观察" }],
+        notice: "已观察",
+      },
+    });
+    await expect(deleteTeachingRecord(outsider, { recordId: created.record.id })).rejects.toMatchObject({ status: 403 });
+    const removed = await deleteTeachingRecord(member, { recordId: created.record.id });
+    expect(removed.notice).toContain("已删除这条示教记录");
+    expect(await prisma.gameTeachingRecord.findUnique({ where: { id: created.record.id } })).toBeNull();
+    const listed = await listTeachingState(member, project.id, environment.id);
+    expect(listed.records.some((item) => item.id === created.record.id)).toBe(false);
+    expect(listed.rule?.version).toBe(1);
+    expect(await prisma.gameParserRule.count()).toBe(1);
+  });
 
   it("目录卡片没有名称时，真实游戏路由和容器仍生成待确认草稿", async () => {
     const { member, project, environment } = await fixture();

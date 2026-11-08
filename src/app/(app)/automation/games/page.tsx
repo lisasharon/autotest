@@ -80,6 +80,7 @@ export default function GameChecksPage() {
   const [error, setError] = useState("");
   const [pending, setPending] = useState("");
   const [confirming, setConfirming] = useState(false);
+  const [spotHint, setSpotHint] = useState("");
   const [launchTimeoutSec, setLaunchTimeoutSec] = useState(restored?.launchTimeoutSec || "60");
   const [recheckFailed, setRecheckFailed] = useState(restored?.recheckFailed === true);
   const [skipPassed, setSkipPassed] = useState(restored ? restored.skipPassed : true);
@@ -281,6 +282,7 @@ export default function GameChecksPage() {
     setRecheckFailed(false);
     setSkipPassed(true);
     setConfirming(false);
+    setSpotHint("");
     setPollFailed(false);
     setLoginMessage("");
   }
@@ -290,6 +292,7 @@ export default function GameChecksPage() {
     const previous = preview;
     setPending("preview");
     setError("");
+    setSpotHint("");
     try {
       setPreview(await api<Preview>("/api/automation/games/preview", { method: "POST", body: JSON.stringify({ grantId: grant.id, startPath }) }));
     } catch (err) {
@@ -391,6 +394,24 @@ export default function GameChecksPage() {
     }
   }
 
+  async function deleteTeaching(recordId: string) {
+    if (!recordId || pending) return;
+    if (!window.confirm("确定删除这条示教记录？已确认的规则会保留。")) return;
+    setPending("delete-record");
+    setError("");
+    try {
+      const data = await api<{ notice: string }>("/api/automation/games/rules", { method: "POST", body: JSON.stringify({ action: "delete-record", recordId }) });
+      if (selectedRecordId === recordId) setSelectedRecordId("");
+      if (compareRecordId === recordId) setCompareRecordId("");
+      setRuleNonce((value) => value + 1);
+      setLoginMessage(data.notice);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "示教记录没有删除");
+    } finally {
+      setPending("");
+    }
+  }
+
   async function discardRule(recordId: string) {
     if (!recordId || pending) return;
     setPending("discard");
@@ -475,6 +496,24 @@ export default function GameChecksPage() {
     catalogLabel: preview?.integrity?.label,
     snapshotCurrent: previewView.asCurrent,
   });
+  useEffect(() => {
+    if (previewView.asCurrent) setSpotHint("");
+  }, [previewView.asCurrent]);
+
+  function requestSpotCheck() {
+    if (!previewView.asCurrent) {
+      setConfirming(false);
+      setSpotHint("需要先进行目录预览后才能开始抽查");
+      return;
+    }
+    if (blockers.length > 0) {
+      setConfirming(false);
+      setSpotHint(blockers[0]?.text || "需要先进行目录预览后才能开始抽查");
+      return;
+    }
+    setSpotHint("");
+    setConfirming(true);
+  }
 
   async function correctCard(gameKey: string, name: string) {
     if (!grant || pending) return;
@@ -532,7 +571,8 @@ export default function GameChecksPage() {
   const moreItems = [
     ...(grant && !reconnectIsPrimary ? [{ id: "reconnect", label: pending === "reconnect" ? "正在确认…" : "重新连接", onClick: () => void reconnect() }] : []),
     ...(grant ? [{ id: "revoke", label: "撤销授权", onClick: () => void revoke(), tone: "danger" as const }] : []),
-    ...(grant?.status === "AUTHORIZED" && !catalogStale ? [{ id: "preview", label: pending === "preview" ? "正在读取…" : "预览目录", onClick: () => void loadPreview() }] : []),
+    ...(grant?.status === "AUTHORIZED" ? [{ id: "preview", label: pending === "preview" ? "正在读取…" : "预览目录", onClick: () => void loadPreview() }] : []),
+    ...(environment ? [{ id: "spot-check", label: "开始抽查进入", onClick: requestSpotCheck }] : []),
     ...(session?.process === "open" || session?.connection === "owned" ? [{ id: "close-browser", label: pending === "close-browser" ? "正在关闭…" : "关闭浏览器", onClick: () => void closeBrowser() }] : []),
   ];
   const teachingRecord = ruleState.records.find((item) => item.id === selectedRecordId) || ruleState.records[0] || null;
@@ -594,13 +634,13 @@ export default function GameChecksPage() {
               <div className="flex flex-wrap items-center justify-end gap-2">
                 {environment ? <Button type="button" variant={grant?.status === "PENDING" || grant?.status === "AUTHORIZED" ? "secondary" : "primary"} disabled={pending === "authorize"} onClick={() => void openLogin()}>{pending === "login" ? "正在打开…" : grant?.status === "PENDING" || grant?.status === "AUTHORIZED" ? "重新打开登录" : "登录并授权"}</Button> : null}
                 {environment ? <Button type="button" variant={grant?.status === "PENDING" ? "primary" : "secondary"} disabled={grant?.status !== "PENDING" || pending === "login"} className={grant?.status === "AUTHORIZED" ? "border-emerald-300 bg-emerald-50 text-emerald-800 disabled:opacity-100" : ""} onClick={() => void authorize()}>{pending === "authorize" ? "正在保存…" : grant?.status === "AUTHORIZED" ? "已授权本次检查" : "登录完成，授权本次检查"}</Button> : null}
-                {environment ? <Button type="button" variant={primary?.label === "开始抽查进入" ? "primary" : "secondary"} disabled={primary?.label !== "开始抽查进入"} title={blockers[0]?.text || ""} onClick={() => { if (primary?.label === "开始抽查进入") primary.run(); }}>{primary?.label === "开始抽查进入" ? "开始抽查进入" : "开始抽查进入"}</Button> : null}
                 {primary && primary.label !== "开始抽查进入" && primary.label !== "登录并授权" && primary.label !== "登录完成，授权本次检查" && primary.label !== "正在打开…" && primary.label !== "正在保存…" ? <Button type="button" onClick={primary.run}>{primary.label}</Button> : null}
                 <Menu label="更多" items={moreItems} />
               </div>
             </div>
             {startedId && !pollFailed ? <p className="mt-3 text-sm text-slate-700">授权浏览器正在按厂商点击游戏卡片。进度和结果在 <Link href={`/automation/games/${startedId}`} className="text-[#4f46e5] underline">抽查报告</Link>。</p> : null}
             {previewView.label ? <p className="mt-3 text-sm text-slate-700">{previewView.label}{previewView.kind !== "reconnecting" && previewView.kind !== "scanning" && preview?.finishedAt ? ` · ${new Date(preview.finishedAt).toLocaleString()}` : ""}{previewView.kind !== "reconnecting" && previewView.kind !== "scanning" && preview?.version ? ` · 版本 ${preview.version}` : ""}{previewView.kind !== "reconnecting" && previewView.kind !== "scanning" && preview?.snapshotSource ? ` · 来源 ${preview.snapshotSource}` : ""}</p> : null}
+            {spotHint ? <p className="mt-3 text-sm text-amber-800">{spotHint}</p> : null}
             {loginMessage ? <p className="mt-3 text-sm text-slate-700">{loginMessage}</p> : null}
             {session?.browserNote && session.browserNote !== loginMessage ? <p className="mt-3 text-sm text-amber-800">{session.browserNote}</p> : null}
           </section>
@@ -687,6 +727,7 @@ export default function GameChecksPage() {
               onConfirm={(id) => void confirmRule(id)}
               onGenerate={(id) => void generateDraft(id)}
               onDiscard={(id) => void discardRule(id)}
+              onDelete={(id) => void deleteTeaching(id)}
               onEdit={(id, patch) => void editRule(id, patch)}
               onManual={() => void manualRule()}
               onReteach={() => void startTeaching()}

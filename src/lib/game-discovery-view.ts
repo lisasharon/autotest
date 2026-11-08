@@ -481,7 +481,11 @@ export function reportNextAction(input: { check: string; catalog: string; errorM
     return { text: `目录不完整：${pages}，补齐后才能开始`, href: "/automation/games?tab=catalog", label: "补齐目录" };
   }
   if (input.check === "未开始") return { text: "目录已完成，游戏检查未开始", href: "/automation/games?tab=check", label: "去开始检查" };
-  if (input.check === "等待人工处理") return { text: "有游戏在检查过程中需要人工确认", href: "#results", label: "查看结果" };
+  if (input.check === "等待人工处理" || input.check === "已停止") {
+    const specific = (input.errorMessage || "").trim();
+    if (input.check === "已停止" && !specific) return null;
+    return { text: specific || "有游戏在检查过程中需要人工确认", href: "#results", label: "查看结果" };
+  }
   return null;
 }
 

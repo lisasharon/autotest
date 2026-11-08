@@ -482,7 +482,11 @@ async function probePage(live: LiveLogin) {
 
 async function readSessionRecord(grantId: string) {
   try {
-    return sessionRecordFromStorage(await getRedis().get(sessionKey(grantId)));
+    const raw = await Promise.race([
+      getRedis().get(sessionKey(grantId)),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 800)),
+    ]);
+    return sessionRecordFromStorage(raw);
   } catch {
     return null;
   }

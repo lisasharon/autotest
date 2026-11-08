@@ -31,6 +31,13 @@ export const GAME_CHECK_LIMITS = {
   stabilityMs: 3_000,
 } as const;
 
+export function gameCheckStallLimitMs(launchTimeoutMs?: number) {
+  const limits = gameCheckLimits();
+  const raw = Number(launchTimeoutMs);
+  const budget = Number.isFinite(raw) && raw >= 5_000 ? Math.min(120_000, Math.floor(raw)) : limits.perGameMs;
+  return budget + limits.recoverMs + 20_000;
+}
+
 export function gameCheckLimits() {
   const number = (name: string, fallback: number) => {
     const raw = process.env[name];

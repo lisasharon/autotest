@@ -4,7 +4,7 @@ import path from "node:path";
 import { Prisma } from "@/generated/prisma/client";
 import { artifactDir } from "@/lib/config";
 import { ApiError } from "@/lib/errors";
-import { BUILTIN_PARSER, clampGameCount, classifySurfaceCard, countCards, GAME_CHECK_LIMITS, gameCheckLimits, listedCatalogStatus, parsePatrolOptions, RECOGNITION_RULE } from "@/lib/game-catalog";
+import { BUILTIN_PARSER, clampGameCount, classifySurfaceCard, countCards, GAME_CHECK_LIMITS, gameCheckLimits, gameCheckStallLimitMs, listedCatalogStatus, parsePatrolOptions, RECOGNITION_RULE } from "@/lib/game-catalog";
 import { checkCountSummary, checkResultScope, formatCheckProgress, mergeCandidateResults, parseDiscoveryCommand, presentCheckResults, presentDiscovery, publicStopReason, reportHeadings, reportNextAction, tallyStoredResults, type CatalogTotals } from "@/lib/game-discovery-view";
 import { redactText } from "@/lib/logger";
 import { observeGame } from "@/lib/observe-log";
@@ -104,8 +104,41 @@ export function startGameOwnerLoop() {
   holder.__autotestGameOwner = slot;
 }
 
+const STALLED_CHECK_MESSAGE = "某一款页面没有在期限内响应，检查已停下。已记下的结果保留，其余游戏未继续。";
+
+async function releaseStalledTask(taskId: string) {
+  const task = await prisma.gameCheckTask.findFirst({
+    where: { id: taskId, status: "RUNNING", finishedAt: null },
+    select: { id: true, catalog: true, startedAt: true, updatedAt: true },
+  }).catch(() => null);
+  if (!task) return false;
+  const limit = gameCheckStallLimitMs(readStoredPatrol(task.catalog).launchTimeoutMs);
+  const latest = await prisma.gameCheckItem.findFirst({
+    where: { taskId: task.id },
+    orderBy: { updatedAt: "desc" },
+    select: { updatedAt: true },
+  }).catch(() => null);
+  const beat = (latest?.updatedAt ?? task.startedAt ?? task.updatedAt).getTime();
+  if (Date.now() - beat < limit) return false;
+  const closed = await prisma.gameCheckTask.updateMany({
+    where: { id: task.id, status: "RUNNING", finishedAt: null },
+    data: {
+      status: "NEEDS_HUMAN",
+      stopKind: "NONE",
+      finishedAt: new Date(),
+      errorMessage: STALLED_CHECK_MESSAGE,
+    },
+  });
+  return closed.count > 0;
+}
+
 async function runOwnedQueuedChecks() {
   for (const grantId of ownedGrantIds()) {
+    const running = await prisma.gameCheckTask.findFirst({
+      where: { grantId, status: "RUNNING", finishedAt: null },
+      select: { id: true },
+    }).catch(() => null);
+    if (running) await releaseStalledTask(running.id).catch(() => undefined);
     const task = await prisma.gameCheckTask.findFirst({
       where: { grantId, status: "QUEUED", finishedAt: null },
       select: { id: true },
@@ -794,6 +827,12 @@ export async function discardTeachingRecord(user: AppUser, input: unknown) {
   return { record: presentTeachingRecord(saved), notice: "已放弃这份草稿。示教记录仍可查看，规则没有自动确认。" };
 }
 
+export async function deleteTeachingRecord(user: AppUser, input: unknown) {
+  const record = await teachingRecordFor(user, recordIdFrom(input));
+  await prisma.gameTeachingRecord.delete({ where: { id: record.id } });
+  return { notice: "已删除这条示教记录。已确认的规则仍保留。" };
+}
+
 export async function editTeachingRecord(user: AppUser, input: unknown) {
   const record = await teachingRecordFor(user, recordIdFrom(input));
   if (record.discardedAt) throw new ApiError(400, "已放弃的草稿不能再编辑。可以改用另一次示教。");
@@ -1396,6 +1435,7 @@ export async function confirmGameSurface(user: AppUser, taskId: string, input: u
 }
 
 export async function getGameCheck(user: AppUser, taskId: string) {
+  await releaseStalledTask(taskId).catch(() => undefined);
   const task = await prisma.gameCheckTask.findFirst({
     where: { id: taskId, project: accessibleProjectWhere(user) },
     include: { ...taskInclude(), items: { orderBy: { createdAt: "asc" } } },
