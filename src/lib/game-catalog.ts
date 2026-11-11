@@ -1,3 +1,4 @@
+import type { LaunchAttempt } from "@/lib/game-launch-state";
 export const BUILTIN_PARSER = {
   version: 0,
   label: "未经验证",
@@ -693,6 +694,149 @@ export function countCards(cards: GameCard[]) {
     unknown: cards.filter((item) => item.catalogStatus === "UNKNOWN").length,
     total: cards.length,
   };
+}
+
+
+const LAUNCH_QUERY_KEYS = new Set(["gameId", "gameName", "gameCode", "providerCode"]);
+
+export type LaunchRouteRead = {
+  onGameRoute: boolean;
+  pathGameId: string | null;
+  queryGameId: string | null;
+  routeGameName: string | null;
+  routeGameCode: string | null;
+  routeProviderCode: string | null;
+};
+
+export function readLaunchRoute(raw: string): LaunchRouteRead {
+  const empty: LaunchRouteRead = { onGameRoute: false, pathGameId: null, queryGameId: null, routeGameName: null, routeGameCode: null, routeProviderCode: null };
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return empty;
+  }
+  const onGameRoute = /\/game\/[^/?#]+/.test(url.pathname);
+  const slug = url.pathname.split("/").filter(Boolean).pop() || "";
+  const numeric = /^(\d+)/.exec(slug);
+  const picked = { gameId: null as string | null, gameName: null as string | null, gameCode: null as string | null, providerCode: null as string | null };
+  if (onGameRoute) {
+    for (const [key, value] of url.searchParams) {
+      if (!LAUNCH_QUERY_KEYS.has(key)) continue;
+      const text = clean(value, 80);
+      if (text) picked[key as keyof typeof picked] = text;
+    }
+  }
+  return {
+    onGameRoute,
+    pathGameId: onGameRoute && numeric ? numeric[1] : null,
+    queryGameId: picked.gameId,
+    routeGameName: picked.gameName,
+    routeGameCode: picked.gameCode,
+    routeProviderCode: picked.providerCode,
+  };
+}
+
+/** 只比较路径里的游戏 ID 和目录 gameId。查询参数 ID 不参与这个值。 */
+export function pathIdConflict(catalogGameId: string, pathGameId: string | null): boolean | null {
+  if (!pathGameId || !clean(catalogGameId, 80)) return null;
+  return pathGameId !== clean(catalogGameId, 80);
+}
+
+/** 查询参数 gameId 与目录 gameId。参数不存在时是 null，不写进 idConflict。 */
+export function queryIdConflict(catalogGameId: string, queryGameId: string | null): boolean | null {
+  if (!queryGameId || !clean(catalogGameId, 80)) return null;
+  return queryGameId !== clean(catalogGameId, 80);
+}
+
+export type IframeLoad = "SUCCESS" | "FAILED" | "TIMEOUT" | "UNKNOWN";
+
+export type IframeCycle = {
+  host: string | null;
+  path: string | null;
+  load: "SUCCESS" | "FAILED" | "UNKNOWN";
+  generation: number;
+};
+
+/** 同一 Frame 开始新文档时换代并把 load 放回 UNKNOWN。同一代只更新地址。 */
+export function beginIframeDocument(
+  note: IframeCycle | null,
+  endpoint: { host: string | null; path: string | null },
+  documentChanged: boolean,
+): IframeCycle {
+  if (!note || documentChanged) {
+    return {
+      host: endpoint.host,
+      path: endpoint.path,
+      load: "UNKNOWN",
+      generation: note ? note.generation + 1 : 1,
+    };
+  }
+  if (!endpoint.host && !endpoint.path) return note;
+  return { ...note, host: endpoint.host, path: endpoint.path };
+}
+
+/** 只有这一代自己的文档 load 完成才能写成 SUCCESS。迟到的上一代 Promise 原样返回。 */
+export function completeIframeDocument(
+  note: IframeCycle,
+  generation: number,
+  endpoint: { host: string | null; path: string | null },
+  documentReady: boolean,
+): IframeCycle {
+  if (note.generation !== generation || !documentReady || note.load === "FAILED") return note;
+  const known = Boolean(endpoint.host || endpoint.path);
+  return {
+    ...note,
+    host: known ? endpoint.host : note.host,
+    path: known ? endpoint.path : note.path,
+    load: "SUCCESS",
+  };
+}
+
+export type LaunchIframe = { host: string | null; path: string | null; load: IframeLoad };
+
+export type LaunchMeta = {
+  kind: "launch-meta";
+  catalogGameCode: string | null;
+  routeGameId: string | null;
+  routeGameName: string | null;
+  routeGameCode: string | null;
+  routeProviderCode: string | null;
+  queryGameId: string | null;
+  idConflict: boolean | null;
+  queryIdConflict: boolean | null;
+  iframeCount: number;
+  iframes: LaunchIframe[];
+  launch?: LaunchAttempt;
+};
+
+export function buildLaunchMeta(input: {
+  catalogGameId: string;
+  catalogGameCode?: string | null;
+  pathGameId: string | null;
+  queryGameId: string | null;
+  routeGameName: string | null;
+  routeGameCode: string | null;
+  routeProviderCode: string | null;
+  iframes: LaunchIframe[];
+  launch?: LaunchAttempt | null;
+}): LaunchMeta {
+  const iframes = input.iframes.slice(0, 6);
+  const meta: LaunchMeta = {
+    kind: "launch-meta",
+    catalogGameCode: clean(input.catalogGameCode || "", 80) || null,
+    routeGameId: input.pathGameId,
+    routeGameName: input.routeGameName,
+    routeGameCode: input.routeGameCode,
+    routeProviderCode: input.routeProviderCode,
+    queryGameId: input.queryGameId,
+    idConflict: pathIdConflict(input.catalogGameId, input.pathGameId),
+    queryIdConflict: queryIdConflict(input.catalogGameId, input.queryGameId),
+    iframeCount: iframes.length,
+    iframes,
+  };
+  if (input.launch) meta.launch = input.launch;
+  return meta;
 }
 
 function clean(value: string, max: number) {
