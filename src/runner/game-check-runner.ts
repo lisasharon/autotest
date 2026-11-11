@@ -4,6 +4,8 @@ import { artifactDir } from "@/lib/config";
 import { assessLaunchSignals, canLaunchGame, capWait, cardFromGameLink, catalogAdvance, catalogCoverage, catalogFailureReason, catalogPageKey, decideHref, formatCatalogAmount, formatCheckEvidence, gameCheckLimits, GAME_CHECK_LIMITS, interpretRecordedCards, isAllowedGameHost, judgeEntry, listedCatalogStatus, observationFromUrl, parseCatalogProgress, pendingHostObservation, sampleCardsPerVendor, selectCatalogLinks, skipReason, countCards, unclassifiedCards, type CatalogStatus, type CheckEvidence, type GameCard, type ObservedRequest, type RawGameCard, type RequestPhase, type SurfaceCard } from "@/lib/game-catalog";
 import { nextFrameEvents, observeGame, type FrameMarks } from "@/lib/observe-log";
 import { loadGameCatalog } from "@/lib/game-list-sync";
+import type { CatalogIdentity, SearchInputStatus } from "@/lib/lobby-card-locate";
+import { locateSelectedLobbyCard } from "@/runner/selected-lobby-search";
 import { buildApiGameCatalog, isCasinoCatalogPath } from "@/runner/api-catalog";
 import { startTeachCapture, stopTeachCapture } from "@/runner/teach-snapshot";
 import { judgeGameScreenshot, paintIsMeaningful, pngDifference, scanPng, type VisionJudgement } from "@/lib/screenshot-judge";
@@ -1160,10 +1162,20 @@ export type GameFrameWatch = {
 
 type RawFrame = { src: string; width: number; height: number; visible: boolean; nested: boolean; loaded: boolean };
 
-export async function locateGameCard(page: import("playwright").Page, card: Pick<GameCard, "gameKey" | "name" | "href">): Promise<{ ok: true; locator: import("playwright").Locator; href: string; matchedBy: string } | { ok: false; reason: string }> {
+export async function locateGameCard(page: import("playwright").Page, card: Pick<GameCard, "gameKey" | "name" | "href" | "vendor">, options?: { allowLobbySearch?: boolean; catalogIdentity?: (gameId: string) => CatalogIdentity | null }): Promise<{ ok: true; locator: import("playwright").Locator; href: string; matchedBy: string; diagnosis?: string; searchEntryClicked?: boolean; searchPageReached?: boolean; searchInputStatus?: SearchInputStatus } | { ok: false; reason: string; diagnosis?: string; searchEntryClicked?: boolean; searchPageReached?: boolean; searchInputStatus?: SearchInputStatus }> {
+  if (!options?.allowLobbySearch) return locateVisibleGameCard(page, card);
+  return locateSelectedLobbyCard(page, { gameKey: card.gameKey, name: card.name, href: card.href, vendor: card.vendor }, {
+    catalog: options.catalogIdentity?.(card.gameKey) || null,
+    catalogUrl: safePath(page.url()),
+  });
+}
+
+async function locateVisibleGameCard(page: import("playwright").Page, card: Pick<GameCard, "gameKey" | "name" | "href">, options?: { reveal?: boolean }): Promise<{ ok: true; locator: import("playwright").Locator; href: string; matchedBy: string } | { ok: false; reason: string }> {
   const limits = gameCheckLimits();
+  const reveal = options?.reveal !== false;
+  const passes = reveal ? Math.min(limits.maxLoadMore, 8) + 1 : 1;
   let lastReason = `当前已加载的目录里没有 game_id=${card.gameKey || "空"}、名称「${card.name || "空"}」的真实游戏卡片。未使用入口地址跳转。`;
-  for (let attempt = 0; attempt < Math.min(limits.maxLoadMore, 8) + 1; attempt += 1) {
+  for (let attempt = 0; attempt < passes; attempt += 1) {
     const found = await markGameCard(page, card);
     if (found.ok) {
       const locator = page.locator(`[${CARD_MARK}="1"]`).first();
@@ -1188,7 +1200,7 @@ export async function locateGameCard(page: import("playwright").Page, card: Pick
       }
     }
     lastReason = found.ok ? lastReason : found.reason;
-    if (attempt >= Math.min(limits.maxLoadMore, 8)) break;
+    if (!reveal || attempt >= Math.min(limits.maxLoadMore, 8)) break;
     const moved = await revealCatalogPage(page);
     if (!moved) break;
     await page.waitForTimeout(400).catch(() => undefined);
