@@ -1,4 +1,8 @@
 import type { LaunchAttempt } from "@/lib/game-launch-state";
+import { selectedLobbyPath } from "@/lib/selected-lobby-path";
+
+export { categoryPageCountsAsCatalog, providerShelfPath, selectedLobbyPath } from "@/lib/selected-lobby-path";
+
 export const BUILTIN_PARSER = {
   version: 0,
   label: "未经验证",
@@ -93,20 +97,166 @@ export type SurfaceKind = "game" | "payment" | "nav" | "promo" | "unclassified";
 
 export type SurfaceCard = RawGameCard & { kind: SurfaceKind };
 
-export type GameCard = RawGameCard & { catalogStatus: CatalogStatus };
+export type GameCard = RawGameCard & { catalogStatus: CatalogStatus; gameCode?: string };
+
+export type PatrolSelection = "vendor" | "selected";
+
+export const SELECTED_RECHECK_LIMIT = 1;
+
+export function uniqueGameIds(value: unknown) {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  for (const item of value) {
+    const id = String(item ?? "").trim().slice(0, 80);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    ids.push(id);
+    if (ids.length >= GAME_CHECK_LIMITS.maxGames) break;
+  }
+  return ids;
+}
 
 export function parsePatrolOptions(input: unknown) {
-  const body = input && typeof input === "object" ? input as { launchTimeoutSec?: unknown; recheckFailed?: unknown; skipPassed?: unknown; perVendor?: unknown } : {};
+  const body = input && typeof input === "object" ? input as { launchTimeoutSec?: unknown; recheckFailed?: unknown; skipPassed?: unknown; perVendor?: unknown; mode?: unknown; gameIds?: unknown } : {};
   const seconds = Number(body.launchTimeoutSec);
   const launchTimeoutMs = Number.isFinite(seconds) && seconds > 0 ? Math.min(120, Math.max(5, Math.floor(seconds))) * 1000 : undefined;
+  const rawMode = body.mode;
+  const mode: PatrolSelection | "invalid" = rawMode === "selected" ? "selected" : rawMode === "vendor" || rawMode == null || rawMode === "" ? "vendor" : "invalid";
   const rawVendor = Number(body.perVendor);
-  const perVendor = Number.isFinite(rawVendor) && rawVendor > 0 ? Math.min(100, Math.max(1, Math.floor(rawVendor))) : undefined;
+  const perVendor = mode === "selected" || mode === "invalid" || !Number.isFinite(rawVendor) || rawVendor <= 0 ? undefined : Math.min(100, Math.max(1, Math.floor(rawVendor)));
   return {
     launchTimeoutMs,
     recheckFailed: body.recheckFailed === true,
     skipPassed: body.skipPassed !== false,
     perVendor,
+    mode,
+    gameIds: mode === "selected" ? uniqueGameIds(body.gameIds) : [],
   };
+}
+
+export function patrolRecheckKeys(items: Array<{ gameKey?: string; name?: string; checkStatus?: string }>, options: { recheckFailed: boolean; skipPassed: boolean }) {
+  return items.flatMap((item) => {
+    const again = (options.recheckFailed && item.checkStatus === "FAILED") || (!options.skipPassed && item.checkStatus === "PASSED");
+    const key = item.gameKey || item.name || "";
+    return again && key ? [key] : [];
+  });
+}
+
+export function selectedGamePlan<T extends { gameId: string; gameCode?: string; name: string; providerCode: string; entryPath: string; foundInCategories?: string[]; status?: string; providerStatus?: string; maintenanceVisible?: boolean }>(games: T[], requestedIds: string[], startPath: string): { error: string; missing: string[] } | { plan: Array<ReturnType<typeof cardFromCatalogGame> & { catalogPath: string }> } {
+  const ids = uniqueGameIds(requestedIds);
+  if (ids.length === 0) return { error: "请至少选择一款游戏" as const, missing: [] as string[] };
+  const byId = new Map<string, T>();
+  for (const game of games) {
+    const id = String(game.gameId || "").trim();
+    if (id && !byId.has(id)) byId.set(id, game);
+  }
+  const missing = ids.filter((id) => !byId.has(id));
+  if (missing.length > 0) return { error: `这些游戏不在当前目录里：${missing.join("、")}` as const, missing };
+  const lobbyPath = selectedLobbyPath(startPath);
+  const plan = ids.map((id) => {
+    const game = byId.get(id)!;
+    const card = cardFromCatalogGame(game);
+    return { ...card, catalogPath: lobbyPath };
+  });
+  return { plan };
+}
+
+export function choosePatrolQueue<T>(input: {
+  mode: PatrolSelection | "invalid";
+  perVendor?: number;
+  storedPlan: T[];
+  allCards: T[];
+  buildRandom: () => T[];
+  error?: string;
+}): { queue: T[]; usedRandom: boolean; limited: boolean; error?: string } {
+  if (input.mode === "invalid") return { queue: [] as T[], usedRandom: false, limited: true, error: input.error || "抽查模式无法识别，已停止，没有改查整个目录或随机游戏" };
+  if (input.mode === "selected") {
+    if (input.storedPlan.length === 0) return { queue: [] as T[], usedRandom: false, limited: true, error: input.error || "指定游戏抽查没有可执行的计划，已停止，没有改查其他游戏" };
+    return { queue: input.storedPlan, usedRandom: false, limited: true };
+  }
+  if (input.perVendor) {
+    if (input.storedPlan.length > 0) return { queue: input.storedPlan, usedRandom: false, limited: true };
+    return { queue: input.buildRandom(), usedRandom: true, limited: true };
+  }
+  return { queue: input.allCards, usedRandom: false, limited: false };
+}
+
+export function resolveStoredPatrolMode(patrol: { mode?: unknown; perVendor?: unknown; gameIds?: unknown } | undefined, samplePlan: unknown) {
+  const mode = patrol?.mode;
+  if (mode === "selected") return { mode: "selected" as const };
+  if (mode === "vendor") return { mode: "vendor" as const };
+  if (mode !== undefined && mode !== null && mode !== "") return { mode: "invalid" as const, error: `抽查模式无法识别：${String(mode).slice(0, 40)}。已停止，没有改查整个目录或随机游戏` };
+  const gameIds = Array.isArray(patrol?.gameIds) ? patrol.gameIds.filter((item) => String(item ?? "").trim()) : [];
+  if (gameIds.length > 0) return { mode: "invalid" as const, error: "指定游戏抽查缺少模式标识，已停止，没有改查其他游戏" };
+  const hasPlan = Array.isArray(samplePlan) && samplePlan.length > 0;
+  const perVendor = Number(patrol?.perVendor);
+  const historicalVendor = Number.isFinite(perVendor) && perVendor > 0;
+  if (hasPlan && !historicalVendor) return { mode: "invalid" as const, error: "任务有抽查计划但没有模式标识，已停止，没有改查整个目录" };
+  return { mode: "vendor" as const };
+}
+
+export function formatPlanIssues(issues: Array<{ index: number; reason: string }>) {
+  return issues.map((issue) => `第 ${issue.index} 行：${issue.reason}`).join("；");
+}
+
+export function validateSelectedSamplePlan(value: unknown, catalogIds?: ReadonlySet<string>) {
+  if (!Array.isArray(value) || value.length === 0) {
+    return { ok: false as const, error: "指定游戏抽查缺少计划，已停止，没有改查其他游戏", issues: [{ index: 0, reason: "计划为空或不是列表" }] };
+  }
+  if (value.length > GAME_CHECK_LIMITS.maxRecorded) {
+    return { ok: false as const, error: `指定游戏抽查计划超过 ${GAME_CHECK_LIMITS.maxRecorded} 款，已停止，没有执行其中一部分`, issues: [{ index: 0, reason: "计划过长" }] };
+  }
+  const issues: Array<{ index: number; reason: string }> = [];
+  const seen = new Set<string>();
+  const plan: Array<{ gameKey: string }> = [];
+  value.forEach((item, index) => {
+    const line = index + 1;
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      issues.push({ index: line, reason: "不是游戏记录" });
+      return;
+    }
+    const raw = (item as { gameKey?: unknown }).gameKey;
+    if (typeof raw !== "string" && typeof raw !== "number") {
+      issues.push({ index: line, reason: "缺少 gameKey" });
+      return;
+    }
+    const gameKey = String(raw).trim();
+    if (!gameKey || gameKey.length > 80) {
+      issues.push({ index: line, reason: "gameKey 为空或超过 80 个字符" });
+      return;
+    }
+    if (seen.has(gameKey)) {
+      issues.push({ index: line, reason: `gameKey 重复：${gameKey}` });
+      return;
+    }
+    if (catalogIds && !catalogIds.has(gameKey)) {
+      issues.push({ index: line, reason: `gameKey ${gameKey} 不在当前目录里` });
+      return;
+    }
+    seen.add(gameKey);
+    plan.push({ gameKey });
+  });
+  if (issues.length > 0) return { ok: false as const, error: `指定游戏抽查计划无效，已停止，没有执行其余游戏。${formatPlanIssues(issues)}`, issues };
+  return { ok: true as const, plan };
+}
+
+export function orderSelectedQueue<T>(queue: T[], keyOf: (item: T) => string, alreadyAttempted: ReadonlySet<string>) {
+  const first: T[] = [];
+  const again: T[] = [];
+  for (const item of queue) {
+    if (alreadyAttempted.has(keyOf(item))) again.push(item);
+    else first.push(item);
+  }
+  return [...first, ...again];
+}
+
+export function selectedLaunchAllowance(input: { attempts: number; recheck: boolean; recheckLimit?: number }) {
+  const limit = input.recheckLimit ?? SELECTED_RECHECK_LIMIT;
+  if (input.attempts <= 0) return "first" as const;
+  if (!input.recheck) return "done" as const;
+  if (input.attempts >= 1 + limit) return "budget" as const;
+  return "recheck" as const;
 }
 
 export function sampleCardsPerVendor<T extends { vendor: string }>(cards: T[], perVendor: number, random: () => number = Math.random) {
@@ -145,6 +295,22 @@ export function classifyCatalogStatus(raw: string): CatalogStatus {
   if (MAINTENANCE.has(text)) return "MAINTENANCE";
   if (CLOSED.has(text)) return "CLOSED";
   return "UNKNOWN";
+}
+
+export function cardFromCatalogGame(game: { gameId: string; gameCode?: string; name: string; providerCode: string; entryPath: string; foundInCategories?: string[]; status?: string; providerStatus?: string; maintenanceVisible?: boolean }): GameCard {
+  const status = listedCatalogStatus(game);
+  const gameCode = clean(game.gameCode || "", 80);
+  return {
+    gameKey: game.gameId,
+    name: game.name,
+    vendor: game.providerCode,
+    ...(gameCode ? { gameCode } : {}),
+    statusText: status.statusText,
+    href: game.entryPath,
+    foundVia: "接口清单",
+    recognition: `出现在 ${(game.foundInCategories || []).join("、") || "未分类"}。status=${game.status || "空"}，provider_status=${game.providerStatus || "空"}。`,
+    catalogStatus: status.catalogStatus,
+  };
 }
 
 export function listedCatalogStatus(game: { maintenanceVisible?: boolean; status?: string }): { catalogStatus: CatalogStatus; statusText: string } {
