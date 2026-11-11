@@ -352,7 +352,7 @@ function providerCatalogPath(vendor: string, startPath: string) {
   return `/casino/category/provider/${code}`;
 }
 
-function buildVendorClickQueue(cards: GameCard[], startPath: string, perVendor: number) {
+export function buildVendorClickQueue(cards: GameCard[], startPath: string, perVendor: number) {
   const groups = new Map<string, GameCard[]>();
   for (const card of cards) {
     if (!canLaunchGame(card.catalogStatus)) continue;
