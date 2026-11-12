@@ -53,6 +53,7 @@ type Task = {
   tally?: { total: number; checked: number; passed: number; opened: number; failed: number; timeout: number; skipped: number; needsHuman: number; unchecked: number; checking: number; left?: number };
   tallyBasis?: "sample" | "catalog";
   perVendor?: number | null;
+  selectionMode?: "vendor" | "selected";
   nextAction?: { text: string; href: string; label: string } | null;
   catalog: {
     open?: number;
@@ -215,6 +216,7 @@ export default function GameCheckReportPage() {
           ) : null}
           {tally ? (
             <section className="grid gap-2 sm:grid-cols-3 lg:grid-cols-6">
+              {task.selectionMode === "selected" ? <p className="sm:col-span-3 lg:col-span-6 text-sm text-slate-600">这次只检查计划中的指定游戏，不会随机抽取。计划里还没点到的游戏算未检查。</p> : null}
               {task.perVendor ? <p className="sm:col-span-3 lg:col-span-6 text-sm text-slate-600">每个厂商抽查 {task.perVendor} 个。目录总数和抽查计划分开计。计划里还没点到的游戏算未检查。</p> : null}
               {[
                 [task.tallyBasis === "sample" ? "计划抽查" : "目录游戏总数", tally.total],

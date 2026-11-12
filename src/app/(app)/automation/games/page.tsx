@@ -5,13 +5,14 @@ import { useEffect, useRef, useState } from "react";
 import { GameDiscoveryPanel, type DiscoveryInitial } from "@/components/game-discovery-panel";
 import { GameRulePanel } from "@/components/game-rule-panel";
 import { PageFrame } from "@/components/page-frame";
-import { Alert, Badge, Button, Field, Menu, Select, TextInput } from "@/components/ui";
+import { Alert, Badge, Button, Field, Menu, Pagination, Select, TextInput } from "@/components/ui";
 import { api } from "@/lib/client";
 import { catalogStatusLabel, gameTaskStatusLabel } from "@/lib/labels";
 import { describePreviewView } from "@/lib/catalog-snapshot-view";
 import { SHELF_SCAN_EXPLANATION, shelfScanLabel } from "@/lib/shelf-scan-view";
 import { collectStartBlockers, teachingUiPhase, type TeachingPhase, type TeachingRecordView } from "@/lib/game-rule-state";
 import { readGamePageState, writeGamePageState, type GameListQuery, type GamePageTab, type GameTeachingView, type RequestListQuery } from "@/lib/game-page-state";
+import { canStartSelectedSpot, clearSpotGames, selectShownGames, spotSelectAllGate, spotSelectionCount, switchSpotMode, toggleSpotGame, type SpotGame, type SpotMode } from "@/lib/spot-check-selection";
 
 type Project = { id: string; name: string; key: string; isSeed: boolean };
 type Environment = { id: string; name: string; host: string; runnable: boolean; reason: string; kind: string; demo: boolean; project: Project };
@@ -81,9 +82,21 @@ export default function GameChecksPage() {
   const [pending, setPending] = useState("");
   const [confirming, setConfirming] = useState(false);
   const [spotHint, setSpotHint] = useState("");
+  const [previewNotice, setPreviewNotice] = useState(false);
   const [launchTimeoutSec, setLaunchTimeoutSec] = useState(restored?.launchTimeoutSec || "60");
   const [recheckFailed, setRecheckFailed] = useState(restored?.recheckFailed === true);
   const [skipPassed, setSkipPassed] = useState(restored ? restored.skipPassed : true);
+  const [spotMode, setSpotMode] = useState<SpotMode>("vendor");
+  const [spotQuery, setSpotQuery] = useState("");
+  const [spotSubmittedQuery, setSpotSubmittedQuery] = useState("");
+  const [spotResultQuery, setSpotResultQuery] = useState<string | null>(null);
+  const [spotPage, setSpotPage] = useState(1);
+  const [spotRows, setSpotRows] = useState<SpotGame[]>([]);
+  const [spotTotal, setSpotTotal] = useState(0);
+  const [spotBusy, setSpotBusy] = useState(false);
+  const [spotError, setSpotError] = useState("");
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [spotChosen, setSpotChosen] = useState<Record<string, SpotGame>>({});
   const [teaching, setTeaching] = useState<GameTeachingView>(restored?.teaching || "idle");
   const [tab, setTab] = useState<GamePageTab>(restored?.tab || "check");
   const [gameQuery, setGameQuery] = useState<GameListQuery>(restored?.gameQuery || { page: 1, pageSize: 10, q: "", status: "" });
@@ -499,16 +512,34 @@ export default function GameChecksPage() {
   useEffect(() => {
     if (previewView.asCurrent) setSpotHint("");
   }, [previewView.asCurrent]);
+  const spotListReady = useRef(false);
+  useEffect(() => {
+    if (!confirming || spotMode !== "selected") {
+      spotListReady.current = false;
+      return;
+    }
+    if (!grant?.id || spotListReady.current) return;
+    spotListReady.current = true;
+    const keyword = spotQuery.trim();
+    setSpotSubmittedQuery(keyword);
+    setSpotResultQuery(null);
+    void loadSpotPage(grant.id, keyword, spotPage, setSpotBusy, setSpotError, setSpotRows, setSpotTotal, setSpotPage, setSpotResultQuery);
+  }, [confirming, spotMode, grant?.id, spotQuery, spotPage]);
 
   function requestSpotCheck() {
     if (!previewView.asCurrent) {
       setConfirming(false);
-      setSpotHint("需要先进行目录预览后才能开始抽查");
+      setPreviewNotice(true);
       return;
     }
     if (blockers.length > 0) {
       setConfirming(false);
-      setSpotHint(blockers[0]?.text || "需要先进行目录预览后才能开始抽查");
+      const text = blockers[0]?.text;
+      if (!text) {
+        setPreviewNotice(true);
+        return;
+      }
+      setSpotHint(text);
       return;
     }
     setSpotHint("");
@@ -532,24 +563,30 @@ export default function GameChecksPage() {
 
   async function start() {
     if (!grant || grant.status !== "AUTHORIZED" || pending || !previewView.asCurrent) return;
+    if (spotMode === "selected" && !canStartSelectedSpot(selectedIds)) return;
     setPending("start");
     setError("");
     try {
+      const selectedCount = spotSelectionCount(selectedIds);
       const created = await api<{ item: { id: string } }>("/api/automation/games", {
         method: "POST",
         body: JSON.stringify({
           grantId: grant.id,
           startPath,
           snapshotId: preview?.snapshotId || "",
-          perVendor: Math.max(1, Math.min(100, Number(perVendor) || 10)),
           launchTimeoutSec: Number(launchTimeoutSec) || 60,
           recheckFailed,
           skipPassed,
+          ...(spotMode === "selected"
+            ? { mode: "selected", gameIds: selectedIds }
+            : { mode: "vendor", perVendor: Math.max(1, Math.min(100, Number(perVendor) || 10)) }),
         }),
       });
       setConfirming(false);
       setStartedId(created.item.id);
-      setLoginMessage("抽查已开始。请看授权浏览器：它会先进入娱乐场大厅，点厂商的「查看全部」，再按全部厂商列表点击游戏卡片。");
+      setLoginMessage(spotMode === "selected"
+        ? `抽查已开始。这次只检查选中的 ${selectedCount} 款，不会混入随机游戏。`
+        : "抽查已开始。请看授权浏览器：它会先进入娱乐场大厅，点厂商的「查看全部」，再按全部厂商列表点击游戏卡片。");
     } catch (err) {
       setError(err instanceof Error ? err.message : "任务没有创建");
       setPending("");
@@ -794,38 +831,233 @@ export default function GameChecksPage() {
           ) : null}
         </div>
       )}
-      {confirming ? (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-4" onMouseDown={(event) => { if (event.target === event.currentTarget && pending === "") setConfirming(false); }}>
-          <section role="dialog" aria-modal="true" aria-labelledby="start-game-check" className="w-full max-w-md rounded-xl border border-[#e6e9f2] bg-white p-5 shadow-xl">
-            <h2 id="start-game-check" className="text-lg font-semibold text-slate-900">按厂商抽查进入</h2>
-            <p className="mt-2 text-sm text-slate-600">使用刚才授权的同一个浏览器。每个厂商随机抽取下面填写的数量，点击页面上的游戏卡片进入游戏。这一步不是预览目录。不会用地址跳进游戏，也不会下注、旋转、购买、存款、提款或领取。</p>
-            <div className="mt-4 grid gap-3">
-              <Field label="每个厂商抽查数量">
-                <TextInput type="number" min={1} max={100} value={perVendor} onChange={(event) => setPerVendor(event.target.value)} />
-              </Field>
-              <Field label="单款启动超时（秒）">
-                <TextInput type="number" min={5} max={120} value={launchTimeoutSec} onChange={(event) => setLaunchTimeoutSec(event.target.value)} />
-              </Field>
-              <Field label="重新检测已失败的游戏">
-                <Select value={recheckFailed ? "yes" : "no"} onChange={(event) => setRecheckFailed(event.target.value === "yes")}>
-                  <option value="no">否，跳过已失败</option>
-                  <option value="yes">是，再测一次</option>
-                </Select>
-              </Field>
-              <Field label="跳过已成功的游戏">
-                <Select value={skipPassed ? "yes" : "no"} onChange={(event) => setSkipPassed(event.target.value === "yes")}>
-                  <option value="yes">是，跳过已成功</option>
-                  <option value="no">否，重新检测</option>
-                </Select>
-              </Field>
-            </div>
-            <div className="mt-5 flex justify-end gap-2">
-              <Button type="button" variant="secondary" disabled={pending === "start"} onClick={() => setConfirming(false)}>取消</Button>
-              <Button type="button" disabled={pending === "start"} onClick={() => void start()}>{pending === "start" ? "正在提交…" : "确认开始"}</Button>
+      {previewNotice ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-4">
+          <section role="dialog" aria-modal="true" aria-labelledby="preview-required-title" className="w-full max-w-md rounded-xl border border-[#e6e9f2] bg-white p-5 shadow-xl">
+            <p id="preview-required-title" className="text-sm text-slate-700">需要先进行目录预览后才能开始抽查</p>
+            <div className="mt-5 flex justify-end">
+              <Button type="button" onClick={() => setPreviewNotice(false)}>确认</Button>
             </div>
           </section>
         </div>
       ) : null}
+      {confirming ? (
+        <SpotCheckDialog
+          mode={spotMode}
+          perVendor={perVendor}
+          launchTimeoutSec={launchTimeoutSec}
+          recheckFailed={recheckFailed}
+          skipPassed={skipPassed}
+          query={spotQuery}
+          page={spotPage}
+          rows={spotRows}
+          total={spotTotal}
+          busy={spotBusy}
+          error={spotError}
+          selectedIds={selectedIds}
+          chosen={spotChosen}
+          pending={pending === "start"}
+          grantId={grant?.id || ""}
+          onClose={() => { if (pending === "") setConfirming(false); }}
+          onMode={(mode) => setSpotMode(switchSpotMode(mode, selectedIds).mode)}
+          onPerVendor={setPerVendor}
+          onTimeout={setLaunchTimeoutSec}
+          onRecheck={setRecheckFailed}
+          onSkip={setSkipPassed}
+          onQuery={setSpotQuery}
+          selectAll={spotSelectAllGate({ draftQuery: spotQuery, submittedQuery: spotSubmittedQuery, resultQuery: spotResultQuery, total: spotTotal, busy: spotBusy, rowCount: spotRows.length })}
+          onSearch={() => {
+            if (!grant) return;
+            const keyword = spotQuery.trim();
+            setSpotSubmittedQuery(keyword);
+            setSpotResultQuery(null);
+            void loadSpotPage(grant.id, keyword, 1, setSpotBusy, setSpotError, setSpotRows, setSpotTotal, setSpotPage, setSpotResultQuery);
+          }}
+          onPage={(page) => {
+            if (!grant) return;
+            setSpotResultQuery(null);
+            void loadSpotPage(grant.id, spotSubmittedQuery, page, setSpotBusy, setSpotError, setSpotRows, setSpotTotal, setSpotPage, setSpotResultQuery);
+          }}
+          onToggle={(game) => {
+            setSelectedIds((ids) => toggleSpotGame(ids, game.gameKey));
+            setSpotChosen((current) => ({ ...current, [game.gameKey]: game }));
+          }}
+          onSelectShown={(games) => {
+            setSelectedIds((ids) => selectShownGames(ids, games));
+            setSpotChosen((current) => ({ ...current, ...Object.fromEntries(games.map((game) => [game.gameKey, game])) }));
+          }}
+          onClear={() => setSelectedIds(clearSpotGames())}
+          onStart={() => void start()}
+        />
+      ) : null}
     </PageFrame>
+  );
+}
+
+type SpotSetter<T> = (value: T) => void;
+
+async function loadSpotPage(grantId: string, query: string, page: number, setBusy: SpotSetter<boolean>, setError: SpotSetter<string>, setRows: SpotSetter<SpotGame[]>, setTotal: SpotSetter<number>, setPage: SpotSetter<number>, setResultQuery: SpotSetter<string | null>) {
+  setBusy(true);
+  setError("");
+  try {
+    const keyword = query.trim();
+    const data = await api<{ total: number; items: Array<{ gameKey: string; name: string; vendor: string; checkResult?: string }> }>("/api/automation/games/discovery", {
+      method: "POST",
+      body: JSON.stringify({ grantId, section: "games", q: keyword, page, pageSize: 20, status: "" }),
+    });
+    setRows((data.items || []).map((item) => ({ gameKey: item.gameKey, name: item.name, vendor: item.vendor, checkResult: item.checkResult || "未检查" })));
+    setTotal(data.total || 0);
+    setPage(page);
+    setResultQuery(keyword);
+  } catch (err) {
+    setError(err instanceof Error ? err.message : "游戏列表没有加载");
+  } finally {
+    setBusy(false);
+  }
+}
+
+function SpotCheckDialog(props: {
+  mode: SpotMode;
+  perVendor: string;
+  launchTimeoutSec: string;
+  recheckFailed: boolean;
+  skipPassed: boolean;
+  query: string;
+  page: number;
+  rows: SpotGame[];
+  total: number;
+  busy: boolean;
+  error: string;
+  selectedIds: string[];
+  chosen: Record<string, SpotGame>;
+  pending: boolean;
+  grantId: string;
+  onClose: () => void;
+  onMode: (mode: SpotMode) => void;
+  onPerVendor: (value: string) => void;
+  onTimeout: (value: string) => void;
+  onRecheck: (value: boolean) => void;
+  onSkip: (value: boolean) => void;
+  onQuery: (value: string) => void;
+  selectAll: { enabled: boolean; tooMany: boolean; stale: boolean; label: string; query: string | null };
+  onSearch: () => void;
+  onPage: (page: number) => void;
+  onToggle: (game: SpotGame) => void;
+  onSelectShown: (games: SpotGame[]) => void;
+  onClear: () => void;
+  onStart: () => void;
+}) {
+  const selectedCount = spotSelectionCount(props.selectedIds);
+  async function selectCurrent() {
+    const query = props.selectAll.query;
+    if (!props.selectAll.enabled || query === null) return;
+    if (!query) {
+      props.onSelectShown(props.rows);
+      return;
+    }
+    if (!props.grantId) return;
+    try {
+      const data = await api<{ text: string }>("/api/automation/games/discovery", {
+        method: "POST",
+        body: JSON.stringify({ grantId: props.grantId, section: "games", q: query, page: 1, pageSize: 20, status: "", format: "json", scope: "filtered" }),
+      });
+      const parsed = JSON.parse(data.text) as Array<{ gameKey?: string; name?: string; vendor?: string; checkResult?: string }>;
+      props.onSelectShown(parsed.flatMap((item) => item.gameKey ? [{ gameKey: item.gameKey, name: item.name || item.gameKey, vendor: item.vendor || "", checkResult: item.checkResult || "未检查" }] : []));
+    } catch {
+      props.onSelectShown([]);
+    }
+  }
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-4" onMouseDown={(event) => { if (event.target === event.currentTarget) props.onClose(); }}>
+      <section role="dialog" aria-modal="true" aria-labelledby="start-game-check" className="flex h-[min(40rem,90vh)] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-[#e6e9f2] bg-white p-5 shadow-xl">
+        <div className="shrink-0">
+          <h2 id="start-game-check" className="text-lg font-semibold text-slate-900">开始抽查</h2>
+          <p className="mt-2 text-sm text-slate-600">使用刚才授权的同一个浏览器。点击页面上的游戏卡片进入游戏。这一步不是预览目录。不会用地址跳进游戏，也不会下注、旋转、购买、存款、提款或领取。</p>
+        </div>
+        <div className="pane-scroll mt-4 min-h-0 flex-1 overflow-y-auto">
+        <div className="grid gap-3">
+          <Field label="抽查模式">
+            <Select value={props.mode} onChange={(event) => props.onMode(event.target.value === "selected" ? "selected" : "vendor")}>
+              <option value="vendor">按厂商随机抽查</option>
+              <option value="selected">指定游戏抽查</option>
+            </Select>
+          </Field>
+          {props.mode === "vendor" ? (
+            <Field label="每个厂商抽查数量">
+              <TextInput type="number" min={1} max={100} value={props.perVendor} onChange={(event) => props.onPerVendor(event.target.value)} />
+            </Field>
+          ) : (
+            <div className="grid gap-2">
+              <Field label="搜索游戏名称、游戏 ID 或厂商">
+                <TextInput value={props.query} placeholder="例如游戏名、2347369 或厂商" onChange={(event) => props.onQuery(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") props.onSearch(); }} />
+              </Field>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button type="button" variant="secondary" disabled={props.busy} onClick={props.onSearch}>{props.busy ? "正在搜索…" : "搜索"}</Button>
+                <Button type="button" variant="secondary" disabled={!props.selectAll.enabled} onClick={() => void selectCurrent()}>{props.selectAll.label}</Button>
+                <Button type="button" variant="secondary" disabled={selectedCount === 0} onClick={props.onClear}>取消全部选择</Button>
+                <span className="text-sm text-slate-600">已选择 {selectedCount} 款</span>
+              </div>
+              {props.selectAll.stale ? <p className="text-sm text-slate-500">搜索词已变化，请先点击搜索。全选不会沿用上一次的结果数量。</p> : null}
+              {props.selectAll.tooMany ? <p className="text-sm text-amber-700">搜索结果超过 100 款。全选只应覆盖当前结果，请先缩小搜索，或使用「全选本页」留空搜索词后只选当前页。</p> : null}
+              {props.error ? <p className="text-sm text-red-600">{props.error}</p> : null}
+              <div className="overflow-x-auto rounded-lg border border-slate-200">
+                <table className="min-w-full text-left text-sm">
+                  <thead className="bg-slate-50 text-slate-500">
+                    <tr>
+                      <th className="px-3 py-2">选择</th>
+                      <th className="px-3 py-2">游戏名称</th>
+                      <th className="px-3 py-2">gameId</th>
+                      <th className="px-3 py-2">厂商</th>
+                      <th className="px-3 py-2">状态</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {props.rows.map((game) => (
+                      <tr key={game.gameKey} className="border-t border-slate-100">
+                        <td className="px-3 py-2"><input type="checkbox" aria-label={`选择 ${game.name}`} checked={props.selectedIds.includes(game.gameKey)} onChange={() => props.onToggle(game)} /></td>
+                        <td className="px-3 py-2">{game.name}</td>
+                        <td className="px-3 py-2">{game.gameKey}</td>
+                        <td className="px-3 py-2">{game.vendor}</td>
+                        <td className="px-3 py-2">{game.checkResult || "未检查"}</td>
+                      </tr>
+                    ))}
+                    {props.rows.length === 0 ? <tr><td className="px-3 py-4 text-slate-500" colSpan={5}>{props.busy ? "正在加载游戏…" : "没有匹配的游戏"}</td></tr> : null}
+                  </tbody>
+                </table>
+              </div>
+              <Pagination page={props.page} pageSize={20} total={props.total} onPage={props.onPage} />
+              {selectedCount > 0 ? (
+                <div className="flex flex-wrap gap-2">
+                  {props.selectedIds.map((id) => {
+                    const game = props.chosen[id];
+                    return <button key={id} type="button" className="rounded-full border border-slate-200 px-2 py-1 text-xs text-slate-700" onClick={() => props.onToggle(game || { gameKey: id, name: id, vendor: "" })}>取消 {game ? `${game.name}（${game.gameKey}）` : id}</button>;
+                  })}
+                </div>
+              ) : null}
+            </div>
+          )}
+          <Field label="单款启动超时（秒）">
+            <TextInput type="number" min={5} max={120} value={props.launchTimeoutSec} onChange={(event) => props.onTimeout(event.target.value)} />
+          </Field>
+          <Field label="重新检测已失败的游戏">
+            <Select value={props.recheckFailed ? "yes" : "no"} onChange={(event) => props.onRecheck(event.target.value === "yes")}>
+              <option value="no">否，跳过已失败</option>
+              <option value="yes">是，再测一次</option>
+            </Select>
+          </Field>
+          <Field label="跳过已成功的游戏">
+            <Select value={props.skipPassed ? "yes" : "no"} onChange={(event) => props.onSkip(event.target.value === "yes")}>
+              <option value="yes">是，跳过已成功</option>
+              <option value="no">否，重新检测</option>
+            </Select>
+          </Field>
+        </div>
+        </div>
+        <div className="mt-5 flex shrink-0 justify-end gap-2">
+          <Button type="button" variant="secondary" disabled={props.pending} onClick={props.onClose}>取消</Button>
+          <Button type="button" disabled={props.pending || (props.mode === "selected" && !canStartSelectedSpot(props.selectedIds))} onClick={props.onStart}>{props.pending ? "正在提交…" : props.mode === "selected" ? `确认开始（${selectedCount} 款）` : "确认开始"}</Button>
+        </div>
+      </section>
+    </div>
   );
 }

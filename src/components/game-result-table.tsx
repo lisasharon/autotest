@@ -11,6 +11,7 @@ type Row = {
   name: string;
   gameKey: string;
   vendor: string;
+  category: string;
   catalogStatus: string;
   preStatus: string;
   result: string;
@@ -19,6 +20,7 @@ type Row = {
   evidence: string;
   requestSummary: string;
   failureReason: string;
+  resultDetail: string;
   stage?: string;
   checkedAt: string;
   hasScreenshot: boolean;
@@ -32,12 +34,12 @@ const catalogLabel: Record<string, string> = {
 };
 
 function resultTone(label: string) {
-  if (label === "进入成功" || label === "画面已就绪") return "PASSED";
+  if (label === "进入成功" || label === "画面已就绪" || label === "启动成功") return "PASSED";
   if (label === "入口已打开") return "AUTHORIZED";
-  if (label === "进入失败" || label === "站点已离开") return "FAILED";
-  if (label === "加载超时" || label === "超时") return "TIMEOUT";
+  if (label === "进入失败" || label === "站点已离开" || label === "定位失败" || label === "没找到卡片" || label === "启动失败") return "FAILED";
+  if (label === "加载超时" || label === "超时" || label === "启动超时") return "TIMEOUT";
   if (label === "已跳过") return "SKIPPED";
-  if (label === "待确认" || label === "待人工确认" || label === "需要人工继续" || label === "游戏入口已打开") return "NEEDS_HUMAN";
+  if (label === "待确认" || label === "待人工确认" || label === "需要人工继续" || label === "游戏入口已打开" || label === "未确认") return "NEEDS_HUMAN";
   if (label === "检查中") return "CHECKING";
   return "UNCHECKED";
 }
@@ -145,6 +147,7 @@ export function GameResultTable({ taskId }: { taskId: string }) {
               <th className="py-2">游戏名称</th>
               <th>游戏 ID</th>
               <th>厂商</th>
+              <th>分类</th>
               <th>目录状态</th>
               <th>检查结果</th>
               <th>检查时间</th>
@@ -152,20 +155,23 @@ export function GameResultTable({ taskId }: { taskId: string }) {
             </tr>
           </thead>
           <tbody>
-            {rows.length === 0 ? <tr><td className="py-3 text-slate-500" colSpan={7}>{error ? "结果没有加载" : busy ? "正在读取结果" : "这个筛选条件下没有结果。"}</td></tr> : rows.map((row) => (
+            {rows.length === 0 ? <tr><td className="py-3 text-slate-500" colSpan={8}>{error ? "结果没有加载" : busy ? "正在读取结果" : "这个筛选条件下没有结果。"}</td></tr> : rows.map((row) => (
               <Fragment key={row.id}>
                 <tr className="border-t border-[#f1f3f8]">
                   <td className="max-w-40 truncate py-2">{row.name}</td>
                   <td className="font-mono text-xs">{row.gameKey || "无标识"}</td>
                   <td>{row.vendor || "—"}</td>
+                  <td className="text-xs">{row.category || "—"}</td>
                   <td><Badge value={row.catalogStatus}>{catalogLabel[row.catalogStatus] || "页面未标注"}</Badge></td>
-                  <td><Badge value={resultTone(row.resultLabel)}>{row.resultLabel}</Badge></td>
+                  <td>
+                    <Badge value={resultTone(row.resultLabel)}>{row.resultLabel}</Badge>
+                  </td>
                   <td className="text-xs text-slate-500">{row.checkedAt ? formatTime(row.checkedAt) : "—"}</td>
                   <td><button type="button" className="text-[#4338ca]" onClick={() => setOpenId(openId === row.id ? "" : row.id)}>{openId === row.id ? "收起" : "查看详情"}</button></td>
                 </tr>
                 {openId === row.id ? (
                   <tr key={`${row.id}-detail`} className="border-t border-[#f6f7fb] bg-[#f8f9fc]">
-                    <td className="px-2 py-3 text-xs text-slate-700" colSpan={7}>
+                    <td className="px-2 py-3 text-xs text-slate-700" colSpan={8}>
                       <p>目录状态和检查结果分开记录。目录状态来自页面文字，检查结果只在实际点击进入后才有。</p>
                       {row.durationMs != null ? <p className="mt-1">等待时长 {row.durationMs} ms</p> : null}
                       {row.evidence ? <p className="mt-1">判定依据：{row.evidence}</p> : <p className="mt-1">没有判定依据。</p>}

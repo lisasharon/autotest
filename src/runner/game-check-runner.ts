@@ -1,11 +1,13 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { artifactDir } from "@/lib/config";
-import { assessLaunchSignals, canLaunchGame, capWait, cardFromGameLink, catalogAdvance, catalogCoverage, catalogFailureReason, catalogPageKey, decideHref, formatCatalogAmount, formatCheckEvidence, gameCheckLimits, GAME_CHECK_LIMITS, interpretRecordedCards, isAllowedGameHost, judgeEntry, listedCatalogStatus, observationFromUrl, parseCatalogProgress, pendingHostObservation, sampleCardsPerVendor, selectCatalogLinks, skipReason, countCards, unclassifiedCards, type CatalogStatus, type CheckEvidence, type GameCard, type ObservedRequest, type RawGameCard, type RequestPhase, type SurfaceCard } from "@/lib/game-catalog";
+import { assessLaunchSignals, beginIframeDocument, buildLaunchMeta, canLaunchGame, capWait, cardFromCatalogGame, cardFromGameLink, catalogAdvance, catalogCoverage, catalogFailureReason, catalogPageKey, choosePatrolQueue, completeIframeDocument, decideHref, failIframeDocument, formatCatalogAmount, formatCheckEvidence, frameEndpoint, gameCheckLimits, GAME_CHECK_LIMITS, iframeFailureApplies, interpretRecordedCards, isAllowedGameHost, judgeEntry, observationFromUrl, orderSelectedQueue, parseCatalogProgress, pathIdConflict, pendingHostObservation, publicFrameUrl, publishIframeLoads, queryIdConflict, readLaunchRoute, sampleCardsPerVendor, SELECTED_RECHECK_LIMIT, selectedLaunchAllowance, selectCatalogLinks, skipReason, countCards, unclassifiedCards, validateSelectedSamplePlan, type CatalogStatus, type CheckEvidence, type GameCard, type IframeCycle, type LaunchMeta, type ObservedRequest, type PatrolSelection, type RawGameCard, type RequestPhase, type SurfaceCard } from "@/lib/game-catalog";
 import { nextFrameEvents, observeGame, type FrameMarks } from "@/lib/observe-log";
 import { loadGameCatalog } from "@/lib/game-list-sync";
 import type { CatalogIdentity, SearchInputStatus } from "@/lib/lobby-card-locate";
+import { categoryPageCountsAsCatalog } from "@/lib/selected-lobby-path";
 import { locateSelectedLobbyCard } from "@/runner/selected-lobby-search";
+import { applyRegionCapture, assignFrameLoad, frameShotCoversElement, observeLaunchStep, recordLaunchRecovery, retireRegionMemory, selectGameFrame, settleLaunch, type LaunchAttempt, type LaunchFacts, type LaunchFrame, type RegionMemory } from "@/lib/game-launch-state";
 import { buildApiGameCatalog, isCasinoCatalogPath } from "@/runner/api-catalog";
 import { startTeachCapture, stopTeachCapture } from "@/runner/teach-snapshot";
 import { judgeGameScreenshot, paintIsMeaningful, pngDifference, scanPng, type VisionJudgement } from "@/lib/screenshot-judge";
@@ -56,6 +58,7 @@ export type GameCheckDraft = {
   evidenceDetail?: CheckEvidence;
   network: NetworkNote[];
   surface?: SurfaceReport;
+  launchMeta?: LaunchMeta;
 };
 
 export type GameCheckOutcome = {
@@ -82,6 +85,7 @@ export type GameCheckOutcome = {
   attemptedLaunches: number;
   remaining: number;
   samplePlan?: VendorSample[];
+  attemptCounts?: Record<string, number>;
 };
 
 export type VendorSample = GameCard & { catalogPath: string };
@@ -121,14 +125,18 @@ export async function runGameCheck(input: {
   confirmedUnknownKeys: string[];
   maxGames: number;
   perVendor?: number;
+  selectionMode?: PatrolSelection;
   samplePlan?: VendorSample[];
   launchTimeoutMs?: number;
   checkedKeys?: string[];
+  recheckKeys?: string[];
+  attemptCounts?: Record<string, number>;
   priorAttempts?: number;
   gapMs: number;
   taskId: string;
   catalogPath?: string;
   shouldCancel: () => Promise<boolean>;
+  stillOwner?: () => Promise<boolean>;
   grantExpired: () => Promise<string>;
   onItem?: (item: GameCheckDraft) => Promise<void>;
 }): Promise<GameCheckOutcome> {
@@ -143,19 +151,7 @@ export async function runGameCheck(input: {
     stopWatch();
     const notice = `检查清单来自 games.json，未重新扫描目录。${stored.notice || ""}`;
     read = {
-      cards: stored.games.map((game) => {
-        const status = listedCatalogStatus(game);
-        return {
-          gameKey: game.gameId,
-          name: game.name,
-          vendor: game.providerCode,
-          statusText: status.statusText,
-          href: game.entryPath,
-          foundVia: "接口清单" as const,
-          recognition: `出现在 ${game.foundInCategories.join("、") || "未分类"}。status=${game.status || "空"}，provider_status=${game.providerStatus || "空"}。`,
-          catalogStatus: status.catalogStatus,
-        };
-      }),
+      cards: stored.games.map((game) => cardFromCatalogGame(game)),
       notice,
       needsHuman: false,
       stopKind: "NONE",
@@ -195,11 +191,50 @@ export async function runGameCheck(input: {
   let catalogBlocked = "";
   const batchStarted = Date.now();
   const cardKey = (card: GameCard) => card.gameKey || card.name;
-  const samplePlan = input.perVendor ? (input.samplePlan?.length ? input.samplePlan : buildVendorClickQueue(read.cards, input.startPath, input.perVendor)) : undefined;
-  const queue: VendorSample[] = samplePlan || read.cards.map((card) => ({ ...card, catalogPath: input.startPath }));
-  const launchLimit = samplePlan ? samplePlan.length : input.maxGames;
-  const sampledNotice = samplePlan ? `${read.notice} 每个厂商随机抽取最多 ${input.perVendor} 款，在授权浏览器里点击游戏卡片进入。` : read.notice;
-  for (const card of queue) {
+  if (input.selectionMode === "selected") {
+    const catalogIds = stored && stored.games.length > 0 ? new Set(stored.games.map((game) => game.gameId).filter(Boolean)) : undefined;
+    const matched = validateSelectedSamplePlan(input.samplePlan || [], catalogIds);
+    if (!matched.ok) {
+      return pack("FAILED", "NONE", matched.error, [], [], matched.error, emptyDiagnostics(input.startPath, input.cardSelector, matched.error), false, seen);
+    }
+  }
+  const chosen = choosePatrolQueue({
+    mode: input.selectionMode === "selected" ? "selected" : "vendor",
+    perVendor: input.perVendor,
+    storedPlan: input.samplePlan || [],
+    allCards: read.cards.map((card) => ({ ...card, catalogPath: input.startPath })),
+    buildRandom: () => buildVendorClickQueue(read.cards, input.startPath, input.perVendor || 1),
+  });
+  if (chosen.error || (input.selectionMode === "selected" && chosen.queue.length === 0)) {
+    const reason = chosen.error || "指定游戏抽查没有可执行的游戏";
+    return pack("FAILED", "NONE", reason, [], [], reason, emptyDiagnostics(input.startPath, input.cardSelector, reason), false, seen);
+  }
+  const catalogById = new Map<string, CatalogIdentity>();
+  if (stored) {
+    const providerNames = new Map(stored.providers.map((item) => [item.providerCode, item.providerName]));
+    for (const game of stored.games) {
+      if (!game.gameId || catalogById.has(game.gameId)) continue;
+      catalogById.set(game.gameId, { gameId: game.gameId, name: game.name, gameCode: game.gameCode || "", providerCode: game.providerCode, providerName: providerNames.get(game.providerCode) || "" });
+    }
+  }
+  const queue: VendorSample[] = chosen.queue;
+  const launchLimit = chosen.limited ? queue.length : input.maxGames;
+  const sampledNotice = input.selectionMode === "selected"
+    ? `${read.notice} 按指定的 ${queue.length} 款游戏点击卡片进入，不随机抽取。`
+    : input.perVendor
+      ? `${read.notice} 每个厂商随机抽取最多 ${input.perVendor} 款，在授权浏览器里点击游戏卡片进入。`
+      : read.notice;
+  const recheckKeys = new Set(input.recheckKeys || []);
+  const attemptCounts = new Map<string, number>();
+  for (const [key, value] of Object.entries(input.attemptCounts || {})) {
+    const count = Number(value);
+    if (key.trim() && Number.isFinite(count) && count > 0) attemptCounts.set(key, Math.floor(count));
+  }
+  const alreadyAttempted = new Set<string>([...checked, ...recheckKeys]);
+  for (const [key, count] of attemptCounts) if (count > 0) alreadyAttempted.add(key);
+  const ordered = input.selectionMode === "selected" ? orderSelectedQueue(queue, cardKey, alreadyAttempted) : queue;
+  for (const card of ordered) {
+    if (input.stillOwner && !(await input.stillOwner())) break;
     const identity = cardKey(card);
     if (checked.has(identity)) continue;
     if (!canLaunchGame(card.catalogStatus)) {
@@ -212,7 +247,15 @@ export async function runGameCheck(input: {
       checked.add(identity);
       continue;
     }
-    if (priorAttempts + launched >= launchLimit) {
+    if (input.selectionMode === "selected") {
+      const attempts = attemptCounts.get(identity) ?? (recheckKeys.has(identity) ? 1 : 0);
+      const allowance = selectedLaunchAllowance({ attempts, recheck: recheckKeys.has(identity) });
+      if (allowance === "budget" || allowance === "done") {
+        if (allowance === "budget") attemptCounts.set(identity, Math.max(attempts, 1 + SELECTED_RECHECK_LIMIT));
+        checked.add(identity);
+        continue;
+      }
+    } else if (priorAttempts + launched >= launchLimit) {
       await pushItem(skipped(card, "超过本次检查上限，未启动", "NONE"));
       checked.add(identity);
       continue;
@@ -281,12 +324,19 @@ export async function runGameCheck(input: {
       break;
     }
     launched += 1;
-    const judged = await clickAndJudge(input, card);
+    if (input.selectionMode === "selected") {
+      const before = attemptCounts.get(identity) ?? (recheckKeys.has(identity) ? 1 : 0);
+      attemptCounts.set(identity, before + 1);
+    }
+    const judged = await clickAndJudge({ ...input, allowLobbySearch: input.selectionMode === "selected", catalogIdentity: (gameId) => catalogById.get(gameId) || null }, card);
+    if (input.stillOwner && !(await input.stillOwner())) break;
     if (judged.stopKind !== "CANCEL" && judged.stopKind !== "AUTH" && judged.stopKind !== "CHALLENGE") {
       const beforeRecover = safePath(input.page.url());
       const recovered = await recoverToCatalog(input.page, input.origin, card.catalogPath || input.startPath);
       const afterRecover = safePath(input.page.url());
       noteInspectorReturn(judged, beforeRecover, afterRecover);
+      const preserved = recordLaunchRecovery(judged.launchMeta, { ok: recovered.ok, reason: recovered.reason || "" });
+      if (preserved) judged.launchMeta = preserved;
       observeGame("game.directory.restored", {
         task_id: input.taskId,
         game_id: card.gameKey || card.name,
@@ -324,10 +374,11 @@ export async function runGameCheck(input: {
     checkedKeys: [...checked],
     attemptedLaunches: priorAttempts + launched,
     remaining,
+    ...(input.selectionMode === "selected" ? { attemptCounts: Object.fromEntries(attemptCounts) } : {}),
   };
   const failed = items.some((item) => item.checkStatus === "FAILED");
   const needsHuman = items.some((item) => item.checkStatus === "NEEDS_HUMAN");
-  const attachPlan = (outcome: GameCheckOutcome): GameCheckOutcome => samplePlan ? { ...outcome, samplePlan } : outcome;
+  const attachPlan = (outcome: GameCheckOutcome): GameCheckOutcome => chosen.limited ? { ...outcome, samplePlan: queue } : outcome;
   if (catalogBlocked && launched === 0) {
     return attachPlan(finishBatch(pack("FAILED", "NONE", `${catalogBlocked}。授权浏览器没有打开游戏目录，所以没有点击游戏卡片。`, items, queue, sampledNotice, read.diagnostics, false, seen), { ...progress, resume: false }));
   }
@@ -389,7 +440,7 @@ async function ensureCatalog(page: import("playwright").Page, origin: string, st
     if (page.isClosed()) return "授权页面已关闭";
   }
   const opened = await openCatalog(page, origin, startPath, pathname.startsWith("/casino/") ? 8_000 : gameCheckLimits().recoverMs);
-  if (!opened && (await isCatalogReady(page, origin, startPath) || usableCasinoCatalog(page, pathname))) return "";
+  if (!opened && (await isCatalogReady(page, origin, startPath) || (categoryPageCountsAsCatalog(pathname) && usableCasinoCatalog(page, pathname)))) return "";
   if (sameCatalog(page, origin, startPath)) {
     const recovered = await recoverToCatalog(page, origin, startPath);
     if (recovered.ok) return "";
@@ -627,6 +678,7 @@ async function openCatalog(page: import("playwright").Page, origin: string, star
     return "目录页面不合法";
   }
   if (catalog.origin !== origin) return "目录页面不在授权站点内";
+  if (isGameRoute(catalog.pathname)) return "恢复目标不是本次目录，不能当作游戏启动入口";
   const target = `${catalog.pathname}${catalog.search}`;
   if (sameCatalog(page, origin, target)) return "";
   const moved = await within(timeoutMs + 300, page.goto(catalog.toString(), { waitUntil: "domcontentloaded", timeout: timeoutMs }).then(() => true, () => false), false);
@@ -1211,7 +1263,7 @@ async function locateVisibleGameCard(page: import("playwright").Page, card: Pick
 function cardConfirms(card: Pick<GameCard, "gameKey" | "name" | "href">, href: string, text: string, matchedBy: string): { ok: true; href: string } | { ok: false; reason: string } {
   const path = href.split("?")[0].split("#")[0];
   if (UNSAFE_HREF.test(`${path} ${text}`)) return { ok: false, reason: "定位到的链接包含资金或活动操作，未点击。" };
-  if (matchedBy === "data-game-id" || matchedBy === "图片父级卡片") return { ok: true, href: path || href };
+  if (matchedBy === "data-game-id" || matchedBy === "图片父级卡片" || matchedBy === "大厅搜索") return { ok: true, href: path || href };
   const id = gameIdOf(path);
   if (id && card.gameKey && id !== card.gameKey && !decodeURIComponent(path).includes(`${card.gameKey}-`) && id !== card.gameKey) {
     return { ok: false, reason: `卡片链接 ${path} 的游戏标识与 game_id=${card.gameKey} 不一致，未点击。` };
@@ -1269,16 +1321,10 @@ export function unresolvedLaunchStatus(input: { iframeVisible: boolean; paintFla
   return { checkStatus: "FAILED" as const, summary: "加载超时/待确认" };
 }
 
-function noteInspectorReturn(item: GameCheckDraft, before: string, after: string) {
-  const siteLeft = item.summary.includes("站点已离开游戏路由");
-  const moved = Boolean(before) && before !== after;
-  if (!siteLeft && !isGameRoute(before) && !moved) return;
-  const sentence = siteLeft && !moved
-    ? `页面已在 ${after || before}，巡检器没有再跳转。`
-    : `判定后巡检器返回目录，从 ${before || "未知页面"} 到 ${after || "未知页面"}。`;
-  item.summary = `${item.summary}。${sentence.replace(/。$/, "")}`.slice(0, 300);
-  item.evidence = `${item.evidence} ${sentence}`.slice(0, 500);
-  if (item.evidenceDetail) item.evidenceDetail = { ...item.evidenceDetail, note: `${item.evidenceDetail.note} ${sentence}`.slice(0, 800) };
+export function noteInspectorReturn(item: GameCheckDraft, before: string, after: string) {
+  void item;
+  void before;
+  void after;
 }
 
 function gameIdOf(href: string) {
@@ -1429,20 +1475,8 @@ async function readFrameTree(page: import("playwright").Page): Promise<RawFrame[
   return [...top, ...nested].map((row) => ({ ...row, src: publicFrameUrl(row.src) }));
 }
 
-function publicFrameUrl(raw: string) {
-  if (!raw || raw === "about:blank") return raw || "";
-  try {
-    const url = new URL(raw, "http://local");
-    const secret = /token|cookie|password|passwd|secret|auth|session|bearer|otp|authorization|balance/i.test(`${url.pathname}${url.search}`);
-    const path = secret ? `${url.pathname.split("/").slice(0, 2).join("/")}/[已脱敏]` : url.pathname;
-    return `${url.origin === "http://local" ? "" : url.origin}${path}`.slice(0, 180);
-  } catch {
-    return raw.split("?")[0].slice(0, 180);
-  }
-}
-
 async function clickAndJudge(
-  input: { page: import("playwright").Page; origin: string; cardSelector: string; taskId: string; requireCanvas: boolean; requireTitle: boolean; launchTimeoutMs?: number; shouldCancel?: () => Promise<boolean> },
+  input: { page: import("playwright").Page; origin: string; cardSelector: string; taskId: string; requireCanvas: boolean; requireTitle: boolean; launchTimeoutMs?: number; shouldCancel?: () => Promise<boolean>; allowLobbySearch?: boolean; catalogIdentity?: (gameId: string) => CatalogIdentity | null },
   card: GameCard,
 ): Promise<GameCheckDraft> {
   const limits = { ...gameCheckLimits(), perGameMs: input.launchTimeoutMs || gameCheckLimits().perGameMs };
@@ -1471,36 +1505,224 @@ async function clickAndJudge(
   input.page.on("console", onConsole);
   input.page.on("pageerror", onPageError);
   const route = { game: "", current: safePath(input.page.url()) };
+  const routeIds = { pathGameId: null as string | null, queryGameId: null as string | null, routeGameName: null as string | null, routeGameCode: null as string | null, routeProviderCode: null as string | null };
+  const captureRoute = (raw: string) => {
+    const read = readLaunchRoute(raw);
+    if (!read.onGameRoute) return;
+    routeIds.pathGameId = read.pathGameId;
+    routeIds.queryGameId = read.queryGameId;
+    routeIds.routeGameName = read.routeGameName;
+    routeIds.routeGameCode = read.routeGameCode;
+    routeIds.routeProviderCode = read.routeProviderCode;
+  };
+  const iframeNotes: IframeCycle[] = [];
+  const iframeByFrame = new Map<import("playwright").Frame, IframeCycle>();
+  const iframeSeenUrl = new Map<import("playwright").Frame, string>();
+  const iframeRetiredUrl = new Map<import("playwright").Frame, Set<string>>();
+  const frameIds = new Map<import("playwright").Frame, string>();
+  const noteByFrameId = new Map<string, IframeCycle>();
+  let frameSerial = 0;
+  let regionMemory: (RegionMemory & { bytes: Buffer }) | null = null;
+  const identityOf = (frame: import("playwright").Frame) => {
+    const existing = frameIds.get(frame);
+    if (existing) return existing;
+    frameSerial += 1;
+    const id = `pf-${frameSerial}`;
+    frameIds.set(frame, id);
+    return id;
+  };
+  let metaSealed = false;
+  let sealedIframes: LaunchMeta["iframes"] | null = null;
+  const storeIframe = (frame: import("playwright").Frame, previous: IframeCycle | null, next: IframeCycle) => {
+    const id = identityOf(frame);
+    if (!previous) iframeNotes.push(next);
+    else {
+      const index = iframeNotes.indexOf(previous);
+      if (index >= 0) iframeNotes[index] = next;
+    }
+    iframeByFrame.set(frame, next);
+    noteByFrameId.set(id, next);
+    if (previous && next.generation !== previous.generation) {
+      const retired = retireRegionMemory(regionMemory, id, next.generation);
+      regionMemory = retired ? regionMemory : null;
+    }
+  };
+  const noteChildFrame = (frame: import("playwright").Frame, event: "attach" | "navigate") => {
+    if (metaSealed || !frame.parentFrame()) return 0;
+    const currentUrl = frame.url();
+    const previous = iframeByFrame.get(frame) ?? null;
+    if (!previous && iframeNotes.length >= 6) return 0;
+    const seenUrl = iframeSeenUrl.get(frame);
+    const documentChanged = event === "navigate" && seenUrl !== undefined && seenUrl !== currentUrl;
+    if (documentChanged && seenUrl) {
+      const retired = iframeRetiredUrl.get(frame) ?? new Set<string>();
+      retired.add(seenUrl);
+      iframeRetiredUrl.set(frame, retired);
+    }
+    const next = beginIframeDocument(previous, frameEndpoint(publicFrameUrl(currentUrl)), documentChanged);
+    storeIframe(frame, previous, next);
+    iframeSeenUrl.set(frame, currentUrl);
+    return next.generation;
+  };
+  const sealIframes = (budgetEnded: boolean) => {
+    if (sealedIframes) return sealedIframes;
+    metaSealed = true;
+    sealedIframes = publishIframeLoads(iframeNotes, budgetEnded);
+    return sealedIframes;
+  };
+  let locateNote = "";
+  const launchFacts: LaunchFacts = {
+    attemptId: `${card.gameKey}:${started}`,
+    clicked: false,
+    clickMissed: false,
+    routeMatched: false,
+    routeConflict: false,
+    offOrigin: false,
+    explicitFailure: "",
+    frames: [],
+    observedIframeCount: 0,
+    body: { kind: "none", meaningful: false, stable: false, coversGameFrame: false },
+    continueVisible: false,
+    budgetEnded: false,
+  };
+  let launchArmed = false;
+  let launchResult: LaunchAttempt | null = null;
+  let launchSurface = input.page;
+  const refreshRouteFacts = () => {
+    const pathConflict = pathIdConflict(card.gameKey, routeIds.pathGameId);
+    const queryConflict = queryIdConflict(card.gameKey, routeIds.queryGameId);
+    const codeConflict = Boolean(routeIds.routeGameCode && card.gameCode && routeIds.routeGameCode !== card.gameCode);
+    const vendorConflict = Boolean(routeIds.routeProviderCode && card.vendor && routeIds.routeProviderCode !== card.vendor);
+    launchFacts.routeConflict = Boolean(route.game) && (pathConflict === true || queryConflict === true || codeConflict || vendorConflict);
+    launchFacts.routeMatched = Boolean(route.game) && !launchFacts.routeConflict;
+  };
+  const syncLaunchFrames = async (target: import("playwright").Page) => {
+    launchFacts.frames = await collectLaunchFrames(target, input.origin, noteByFrameId, identityOf);
+    launchFacts.observedIframeCount = iframeNotes.length;
+    refreshRouteFacts();
+  };
+  const noteGameFrameRegion = async (target: import("playwright").Page) => {
+    await syncLaunchFrames(target);
+    const selected = selectGameFrame(launchFacts.frames);
+    if (selected.frame) {
+      const retired = retireRegionMemory(regionMemory, selected.frame.id, selected.frame.generation);
+      regionMemory = retired ? regionMemory : null;
+    }
+    const capture = !selected.ambiguous && selected.frame ? await captureFrameRegion(target, selected.frame.id, selected.frame.generation) : null;
+    const pixelsUnchanged = Boolean(
+      capture
+      && regionMemory
+      && regionMemory.frameId === capture.frameId
+      && regionMemory.generation === capture.generation
+      && pngDifference(regionMemory.bytes, capture.bytes).changed === false,
+    );
+    const applied = applyRegionCapture({
+      memory: regionMemory,
+      selected: selected.frame ? { id: selected.frame.id, generation: selected.frame.generation } : null,
+      ambiguous: selected.ambiguous,
+      capture: capture ? { frameId: capture.frameId, generation: capture.generation, meaningful: capture.meaningful, attributed: capture.attributed, byteLength: capture.bytes.length } : null,
+      pixelsUnchanged,
+    });
+    regionMemory = applied.memory && capture ? { ...applied.memory, bytes: capture.bytes } : null;
+    launchFacts.body = applied.body;
+  };
+  const attachLaunchMeta = (draft: GameCheckDraft, budgetEnded: boolean): GameCheckDraft => {
+    launchFacts.budgetEnded = budgetEnded;
+    launchFacts.observedIframeCount = iframeNotes.length;
+    refreshRouteFacts();
+    const launch = launchArmed ? launchResult ?? settleLaunch({ ...launchFacts, budgetEnded }, launchResult) : null;
+    const noted = locateNote && !draft.evidence.includes(locateNote.slice(0, 24))
+      ? { ...draft, evidence: `${draft.evidence} ${locateNote}`.slice(0, 500), evidenceDetail: draft.evidenceDetail ? { ...draft.evidenceDetail, note: `${draft.evidenceDetail.note} ${locateNote}`.slice(0, 800) } : draft.evidenceDetail }
+      : draft;
+    return {
+      ...noted,
+      launchMeta: buildLaunchMeta({
+        catalogGameId: card.gameKey,
+        catalogGameCode: card.gameCode || null,
+        pathGameId: routeIds.pathGameId,
+        queryGameId: routeIds.queryGameId,
+        routeGameName: routeIds.routeGameName,
+        routeGameCode: routeIds.routeGameCode,
+        routeProviderCode: routeIds.routeProviderCode,
+        iframes: sealIframes(budgetEnded),
+        ...(launch ? { launch } : {}),
+      }),
+    };
+  };
   const frameState = { iframePresent: false, iframeLoaded: false, iframeUrl: "" };
   let sawIframe = false;
+  let budgetEnded = false;
   const marks: FrameMarks = { detected: false, loaded: false, surface: false, ready: false };
   let clickedAt = "";
   let openedAt = started;
   let terminalLogged = false;
-  const rememberFrame = (frame: import("playwright").Frame) => {
+  const rememberFrame = (frame: import("playwright").Frame, event: "attach" | "navigate") => {
     if (!frame.parentFrame()) return;
     frameState.iframePresent = true;
     const current = frame.url();
     if (current && current !== "about:blank") frameState.iframeUrl = current;
+    const generation = noteChildFrame(frame, event);
+    if (!generation) return;
     void frame.waitForLoadState("load").then(() => {
+      if (metaSealed) return;
       const loaded = frame.url();
-      if (!loaded || loaded === "about:blank") return;
+      const note = iframeByFrame.get(frame);
+      if (!note || metaSealed) return;
+      const next = completeIframeDocument(note, generation, frameEndpoint(publicFrameUrl(loaded)), Boolean(loaded && loaded !== "about:blank"));
+      if (next === note) return;
+      storeIframe(frame, note, next);
+      if (next.load !== "SUCCESS") return;
       frameState.iframeLoaded = true;
       frameState.iframeUrl = loaded;
     }).catch(() => undefined);
   };
+  const onFrameAttached = (frame: import("playwright").Frame) => rememberFrame(frame, "attach");
+  const onFrameRequestFailed = (request: import("playwright").Request) => {
+    if (metaSealed || request.resourceType() !== "document") return;
+    const frame = request.frame();
+    if (!frame || !frame.parentFrame()) return;
+    let failedUrl = "";
+    try {
+      failedUrl = request.url();
+    } catch {
+      failedUrl = "";
+    }
+    const generation = noteChildFrame(frame, "attach");
+    const note = iframeByFrame.get(frame);
+    if (!note || !generation || metaSealed) return;
+    const seen = iframeSeenUrl.get(frame) || "";
+    if (!iframeFailureApplies(seen, failedUrl, iframeRetiredUrl.get(frame)?.has(failedUrl) ?? false)) return;
+    const next = failIframeDocument(note, generation);
+    if (next !== note) storeIframe(frame, note, next);
+  };
   const onNavigate = (frame: import("playwright").Frame) => {
     if (frame !== input.page.mainFrame()) {
-      rememberFrame(frame);
+      rememberFrame(frame, "navigate");
       return;
     }
+    captureRoute(frame.url());
     const path = safePath(frame.url());
     if (!path) return;
     route.current = path;
     if (isGameRoute(path)) route.game = path;
   };
+  const onFrameDetached = (frame: import("playwright").Frame) => {
+    const id = frameIds.get(frame);
+    frameIds.delete(frame);
+    iframeByFrame.delete(frame);
+    iframeSeenUrl.delete(frame);
+    iframeRetiredUrl.delete(frame);
+    if (!id) return;
+    noteByFrameId.delete(id);
+    if (regionMemory?.frameId === id) {
+      regionMemory = null;
+      launchFacts.body = { kind: "none", meaningful: false, stable: false, coversGameFrame: false };
+    }
+  };
   input.page.on("framenavigated", onNavigate);
-  input.page.on("frameattached", rememberFrame);
+  input.page.on("frameattached", onFrameAttached);
+  input.page.on("framedetached", onFrameDetached);
+  input.page.on("requestfailed", onFrameRequestFailed);
   const stopWatch = watchRequests(input.page, input.origin, safePath(input.page.url()), network, 12, "启动游戏", (failed) => {
     const key = `${failed.method} ${failed.status} ${failed.path}`;
     if (seenFailures.has(key) || seenFailures.size >= 4) return;
@@ -1519,12 +1741,58 @@ async function clickAndJudge(
   });
   const budget = limits.perGameMs;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const watchLaunchRemainder = async (target: import("playwright").Page) => {
+    if (!launchArmed) return;
+    const deadlineAt = openedAt + budget;
+    const task = { checkStatus: "", summary: "", evidence: "", evidenceNote: "" };
+    const sample = async () => {
+      if (target.isClosed()) return;
+      try {
+        const landed = new URL(target.url());
+        captureRoute(target.url());
+        launchFacts.offOrigin = landed.origin !== input.origin && !isAllowedGameHost(landed.host);
+      } catch {
+        launchFacts.offOrigin = true;
+      }
+      const snapshot = await readPageSnapshot(target).catch(() => null);
+      if (snapshot) {
+        if (snapshot.path) route.current = snapshot.path;
+        if (isGameRoute(snapshot.path)) route.game = snapshot.path;
+        const judged = assessLaunchSignals({ text: snapshot.textSample, title: snapshot.title, offOrigin: launchFacts.offOrigin, visibleSurface: false, meaningfulPaint: false, brokenMedia: false, flatPlaceholder: false });
+        if (judged.verdict === "failed") launchFacts.explicitFailure = judged.basis;
+      }
+      const overlay = await findContinueOverlay(target).catch(() => "absent" as const);
+      if (overlay === "visible") launchFacts.continueVisible = true;
+      await noteGameFrameRegion(target);
+    };
+    while (Date.now() + 200 < deadlineAt) {
+      if (launchResult?.stage === "GAME_READY" || launchResult?.stage === "START_FAILED") return;
+      if (target.isClosed()) break;
+      try {
+        await sample();
+      } catch {
+        break;
+      }
+      const step = observeLaunchStep({ now: Date.now(), startedAt: openedAt, deadlineAt, previous: launchResult, facts: launchFacts, task });
+      launchResult = step.attempt;
+      if (step.done) return;
+      const pause = Math.min(400, deadlineAt - Date.now());
+      if (pause <= 0) break;
+      await target.waitForTimeout(pause).catch(() => undefined);
+    }
+    if (!target.isClosed() && launchResult?.stage !== "GAME_READY" && launchResult?.stage !== "START_FAILED") await sample().catch(() => undefined);
+    launchFacts.budgetEnded = true;
+    const step = observeLaunchStep({ now: deadlineAt, startedAt: openedAt, deadlineAt, previous: launchResult, facts: { ...launchFacts, budgetEnded: true }, task });
+    launchResult = step.attempt;
+  };
   try {
     const catalogPath = safePath(input.page.url());
-    const located = await locateGameCard(input.page, card);
+    const located = await locateGameCard(input.page, card, { allowLobbySearch: input.allowLobbySearch === true, catalogIdentity: input.catalogIdentity });
+    locateNote = located.ok ? located.diagnosis || "" : "";
+    if (located.ok) launchArmed = true;
     if (!located.ok) {
       const detail = evidenceDetail({ reason: located.reason, network, consoleErrors, stage: "定位卡片" });
-      return { ...baseItem(card), checkStatus: "FAILED", durationMs: Date.now() - started, summary: "进入失败", evidence: formatCheckEvidence(detail), evidenceDetail: detail, network };
+      return attachLaunchMeta({ ...baseItem(card), checkStatus: "FAILED", durationMs: Date.now() - started, summary: "进入失败", evidence: formatCheckEvidence(detail), evidenceDetail: detail, network }, false);
     }
     openedAt = Date.now();
     clickedAt = new Date(openedAt).toISOString();
@@ -1562,6 +1830,7 @@ async function clickAndJudge(
     };
     const shots = { used: 0, lastAt: 0, lastState: "", shooting: false, kept: { meaningful: false, flat: false, path: "", note: "" } };
     let surfacePage = input.page;
+    launchSurface = surfacePage;
     async function lookAtScreen(required: boolean, visibleSurface = false, decide = false) {
       const state = !visibleSurface && !required ? "no-surface" : shots.kept.meaningful ? "painted" : shots.kept.flat ? "flat" : "surface";
       const take = decide || shouldCaptureShot({ used: shots.used, limit: SHOTS_PER_GAME, lastState: shots.lastState, state, lastAt: shots.lastAt, now: Date.now(), gapMs: PAINT_GAP_MS, hasSaved: Boolean(shots.kept.path), required });
@@ -1581,6 +1850,7 @@ async function clickAndJudge(
         const paint = await samplePaint(surfacePage, input.taskId, card.gameKey || card.name, wait, required && !decide);
         shots.lastState = !visibleSurface && !required ? "no-surface" : paint.meaningful ? "painted" : paint.flat ? "flat" : "surface";
         if (paint.path || paint.meaningful || paint.flat) shots.kept = { meaningful: paint.meaningful, flat: paint.flat, path: paint.path || shots.kept.path, note: paint.note };
+        await noteGameFrameRegion(surfacePage).catch(() => undefined);
         return shots.kept;
       } finally {
         shots.shooting = false;
@@ -1607,7 +1877,9 @@ async function clickAndJudge(
       const elapsed = () => Date.now() - openedAt;
       try {
         await located.locator.click({ timeout: Math.max(200, capWait(budget, elapsed(), 5_000)), noWaitAfter: true });
+        launchFacts.clicked = true;
       } catch {
+        launchFacts.clickMissed = true;
         const detail = evidenceDetail({ reason: "没有点开游戏入口", network, consoleErrors, stage: "打开入口" });
         return { ...baseItem(card), checkStatus: "FAILED", durationMs: elapsed(), summary: "进入失败", evidence: formatCheckEvidence(detail), evidenceDetail: detail, network };
       }
@@ -1629,10 +1901,12 @@ async function clickAndJudge(
         let offOrigin = false;
         try {
           const landed = new URL(input.page.url());
+          captureRoute(input.page.url());
           offOrigin = landed.origin !== input.origin && !isAllowedGameHost(landed.host);
         } catch {
           offOrigin = true;
         }
+        launchFacts.offOrigin = offOrigin;
         const snapshot = await readPageSnapshot(input.page);
         const body = snapshot.textSample;
         const challenge = challengeMessage(200, body);
@@ -1644,6 +1918,7 @@ async function clickAndJudge(
         if (snapshot.path) route.current = snapshot.path;
         if (isGameRoute(snapshot.path)) route.game = snapshot.path;
         const seen = await readLaunchSurface(input.page);
+        await syncLaunchFrames(surfacePage);
         if (seen.iframeVisible) sawIframe = true;
         lastSurface = seen.visibleSurface;
         const siblings = await siblingGamePages(input.page);
@@ -1653,6 +1928,7 @@ async function clickAndJudge(
         } else {
           surfacePage = input.page;
         }
+        launchSurface = surfacePage;
         const awayFor = route.game && route.current && !isGameRoute(route.current) && !offOrigin && !seen.iframeVisible;
         if (awayFor) {
           if (!leftSince) leftSince = Date.now();
@@ -1681,6 +1957,7 @@ async function clickAndJudge(
         lastBasis = judged.basis;
         emitSignals(false, elapsed(), snapshot.path);
         if (judged.verdict === "failed") {
+          launchFacts.explicitFailure = judged.basis;
           terminalLogged = true;
           paint = await lookAtScreen(true, seen.visibleSurface);
         }
@@ -1689,6 +1966,7 @@ async function clickAndJudge(
           paint = confirmed;
           const overlay = await findContinueOverlay(surfacePage).catch(() => "absent" as const);
           if (overlay === "visible") {
+            launchFacts.continueVisible = true;
             const surface = await describeSurface(surfacePage, input.origin, card.name, catalogPath);
             const detail = evidenceDetail({ reason: "游戏画面上有继续或开始覆盖层。没有自动点击，因为该按钮可能进入可投注画面或开始一局。", network, consoleErrors, stage: "等待继续", note: surface.note });
             return { ...baseItem(card), checkStatus: "NEEDS_HUMAN", durationMs: elapsed(), summary: "游戏已加载，等待继续确认", screenshotPath: confirmed.path, entryPath: route.game || snapshot.path, pageTitle: snapshot.title, evidence: formatCheckEvidence(detail), evidenceDetail: detail, surface, network };
@@ -1713,6 +1991,7 @@ async function clickAndJudge(
         if (pause <= 0) break;
         await input.page.waitForTimeout(pause).catch(() => undefined);
       }
+      budgetEnded = true;
       const snapshot = await readPageSnapshot(input.page);
       route.current = snapshot.path;
       if (isGameRoute(snapshot.path)) route.game = snapshot.path;
@@ -1721,6 +2000,7 @@ async function clickAndJudge(
       const paint = await lookAtScreen(true, true, true);
       const overlay = await findContinueOverlay(surfacePage).catch(() => "absent" as const);
       if (overlay === "visible") {
+        launchFacts.continueVisible = true;
         const detail = evidenceDetail({ reason: "期限到达时仍看到继续或开始覆盖层。没有自动点击。", network, consoleErrors, stage: "等待继续", note: paint.note });
         return { ...baseItem(card), checkStatus: "NEEDS_HUMAN", durationMs: Math.min(budget, elapsed()), summary: "游戏已加载，等待继续确认", screenshotPath: paint.path, entryPath: route.game || snapshot.path, pageTitle: snapshot.title, evidence: formatCheckEvidence(detail), evidenceDetail: detail, network };
       }
@@ -1740,7 +2020,7 @@ async function clickAndJudge(
       logTimeout(Math.min(budget, elapsed()), route.game || snapshot.path);
       return { ...baseItem(card), checkStatus: "FAILED", durationMs: Math.min(budget, elapsed()), summary: unresolved.summary, screenshotPath: paint.path, entryPath: route.game || snapshot.path, pageTitle: snapshot.title, evidence: formatCheckEvidence(detail), evidenceDetail: detail, network };
     };
-    return await new Promise<GameCheckDraft>((resolve, reject) => {
+    const launched = await new Promise<GameCheckDraft>((resolve, reject) => {
       let settled = false;
       const finish = (value: GameCheckDraft) => {
         if (settled) return;
@@ -1756,7 +2036,9 @@ async function clickAndJudge(
           const overlay = await within(800, findContinueOverlay(surfacePage).then((value) => value, () => "absent" as const), "absent" as const);
           if (settled) return;
           if (overlay === "visible") {
+            launchFacts.continueVisible = true;
             const detail = evidenceDetail({ reason: `期限到达时仍看到继续或开始覆盖层。没有自动点击。${where}`, network, consoleErrors, stage: "等待继续" });
+            budgetEnded = true;
             finish({ ...baseItem(card), checkStatus: "NEEDS_HUMAN", durationMs: budget, summary: "游戏已加载，等待继续确认", screenshotPath: paint.path, entryPath: route.game || route.current, evidence: formatCheckEvidence(detail), evidenceDetail: detail, network });
             return;
           }
@@ -1766,6 +2048,7 @@ async function clickAndJudge(
             : `已到单款加载期限，仍不能确认游戏主体，记为加载超时/待确认。${where}`;
           const detail = evidenceDetail({ reason, network, consoleErrors, stage: unresolved.checkStatus === "NEEDS_HUMAN" ? "可投注确认" : "加载期限" });
           if (unresolved.checkStatus === "FAILED") logTimeout(budget, route.game || route.current);
+          budgetEnded = true;
           finish({ ...baseItem(card), checkStatus: unresolved.checkStatus, durationMs: budget, summary: unresolved.summary, screenshotPath: paint.path, entryPath: route.game || route.current, evidence: formatCheckEvidence(detail), evidenceDetail: detail, network });
         })();
       }, budget + 1_500);
@@ -1776,12 +2059,28 @@ async function clickAndJudge(
         reject(error);
       });
     });
+    const taskDraft = await launched;
+    const frozen = { checkStatus: taskDraft.checkStatus, summary: taskDraft.summary, evidence: taskDraft.evidence, note: taskDraft.evidenceDetail?.note ?? "" };
+    await watchLaunchRemainder(launchSurface);
+    taskDraft.checkStatus = frozen.checkStatus;
+    taskDraft.summary = frozen.summary;
+    taskDraft.evidence = frozen.evidence;
+    if (taskDraft.evidenceDetail) taskDraft.evidenceDetail = { ...taskDraft.evidenceDetail, note: frozen.note };
+    return attachLaunchMeta(taskDraft, launchFacts.budgetEnded);
   } catch (error) {
     const message = redactText(error instanceof Error ? error.message : "检查这一款时出现异常").replace(/\s+/g, " ").slice(0, 160);
     const opened = Boolean(route.game) || frameState.iframePresent;
     const detail = evidenceDetail({ reason: opened ? `游戏页已打开后检查中断：${message}。没有点击继续、下注或旋转。` : `检查这一款时出现异常：${message}`, network, consoleErrors, stage: opened ? "可投注确认" : "检查异常" });
-    if (opened) return { ...baseItem(card), checkStatus: "NEEDS_HUMAN", durationMs: Math.min(budget, Date.now() - openedAt), summary: "游戏入口已打开，未能确认游戏主体", entryPath: route.game, evidence: formatCheckEvidence(detail), evidenceDetail: detail, network };
-    return { ...baseItem(card), checkStatus: "FAILED", durationMs: Math.min(budget, Date.now() - openedAt), summary: "进入失败", evidence: formatCheckEvidence(detail), evidenceDetail: detail, network };
+    const draft = opened
+      ? { ...baseItem(card), checkStatus: "NEEDS_HUMAN" as const, durationMs: Math.min(budget, Date.now() - openedAt), summary: "游戏入口已打开，未能确认游戏主体", entryPath: route.game, evidence: formatCheckEvidence(detail), evidenceDetail: detail, network }
+      : { ...baseItem(card), checkStatus: "FAILED" as const, durationMs: Math.min(budget, Date.now() - openedAt), summary: "进入失败", evidence: formatCheckEvidence(detail), evidenceDetail: detail, network };
+    const frozen = { checkStatus: draft.checkStatus, summary: draft.summary, evidence: draft.evidence, note: draft.evidenceDetail?.note ?? "" };
+    await watchLaunchRemainder(launchSurface).catch(() => undefined);
+    draft.checkStatus = frozen.checkStatus;
+    draft.summary = frozen.summary;
+    draft.evidence = frozen.evidence;
+    if (draft.evidenceDetail) draft.evidenceDetail = { ...draft.evidenceDetail, note: frozen.note };
+    return attachLaunchMeta(draft, launchFacts.budgetEnded);
   } finally {
     if (timer) clearTimeout(timer);
     if (!input.page.isClosed()) {
@@ -1792,7 +2091,9 @@ async function clickAndJudge(
     input.page.off("console", onConsole);
     input.page.off("pageerror", onPageError);
     input.page.off("framenavigated", onNavigate);
-    input.page.off("frameattached", rememberFrame);
+    input.page.off("frameattached", onFrameAttached);
+    input.page.off("framedetached", onFrameDetached);
+    input.page.off("requestfailed", onFrameRequestFailed);
     await closeStrayGamePages(input.page);
   }
 }
@@ -1810,6 +2111,89 @@ export async function closeStrayGamePages(page: import("playwright").Page) {
     item.close().catch(() => undefined),
     new Promise((resolve) => setTimeout(resolve, 1_500)),
   ])));
+}
+
+async function captureFrameRegion(page: import("playwright").Page, frameId: string, generation: number) {
+  const selector = `[data-autotest-frame-id="${frameId}"]`;
+  try {
+    const locator = page.locator(selector);
+    if (await locator.count() !== 1) return null;
+    const proof = await locator.evaluate((node, expected) => {
+      const element = node as HTMLIFrameElement;
+      const box = element.getBoundingClientRect();
+      const style = getComputedStyle(element);
+      const opacity = Number(style.opacity || "1");
+      return {
+        id: element.getAttribute("data-autotest-frame-id") || "",
+        width: box.width,
+        height: box.height,
+        visible: style.display !== "none" && style.visibility !== "hidden" && opacity > 0,
+        inViewport: box.bottom > 0 && box.right > 0 && box.top < window.innerHeight && box.left < window.innerWidth,
+        expected,
+      };
+    }, frameId);
+    const bytes = await locator.screenshot({ timeout: 800 });
+    if (!bytes?.length || !proof) return null;
+    const scan = scanPng(bytes);
+    const attributed = frameShotCoversElement({
+      shotWidth: scan.width,
+      shotHeight: scan.height,
+      elementWidth: proof.width,
+      elementHeight: proof.height,
+      elementVisible: proof.visible,
+      elementInViewport: proof.inViewport,
+      frameId,
+      elementFrameId: proof.id,
+      readable: scan.readable,
+    });
+    return { frameId, generation, meaningful: paintIsMeaningful(scan), attributed, bytes };
+  } catch {
+    return null;
+  }
+}
+
+async function collectLaunchFrames(
+  page: import("playwright").Page,
+  origin: string,
+  notes: ReadonlyMap<string, { load: LaunchFrame["load"]; generation: number }>,
+  identityOf: (frame: import("playwright").Frame) => string,
+): Promise<LaunchFrame[]> {
+  for (const frame of page.frames()) {
+    if (!frame.parentFrame()) continue;
+    const id = identityOf(frame);
+    const element = await frame.frameElement().catch(() => null);
+    if (!element) continue;
+    await element.evaluate((node, value) => {
+      (node as HTMLIFrameElement).setAttribute("data-autotest-frame-id", value);
+    }, id).catch(() => undefined);
+    await element.dispose().catch(() => undefined);
+  }
+  const dom = await page.evaluate(() => {
+    return Array.from(document.querySelectorAll("iframe")).map((node) => {
+      const frame = node as HTMLIFrameElement;
+      const box = frame.getBoundingClientRect();
+      const style = getComputedStyle(frame);
+      return {
+        frameId: frame.getAttribute("data-autotest-frame-id"),
+        src: frame.getAttribute("src") || "",
+        width: box.width,
+        height: box.height,
+        visible: style.display !== "none" && style.visibility !== "hidden" && box.width > 0 && box.height > 0,
+      };
+    });
+  }).catch(() => []);
+  if (!Array.isArray(dom)) return [];
+  const snapshots = dom.map((item) => {
+    const endpoint = frameEndpoint(publicFrameUrl(item.src || ""));
+    let crossOrigin = false;
+    try {
+      crossOrigin = Boolean(item.src) && item.src !== "about:blank" && new URL(item.src, origin).origin !== origin;
+    } catch {
+      crossOrigin = Boolean(item.src);
+    }
+    return { frameId: item.frameId, host: endpoint.host, path: endpoint.path, width: item.width, height: item.height, visible: item.visible, crossOrigin };
+  });
+  return assignFrameLoad(snapshots, [...notes.entries()].map(([frameId, note]) => ({ frameId, load: note.load, generation: note.generation })));
 }
 
 async function readLaunchSurface(page: import("playwright").Page) {
@@ -2045,7 +2429,7 @@ function pack(
   };
 }
 
-function finishBatch(outcome: GameCheckOutcome, progress: Pick<GameCheckOutcome, "resume" | "checkedKeys" | "attemptedLaunches" | "remaining">): GameCheckOutcome {
+function finishBatch(outcome: GameCheckOutcome, progress: Pick<GameCheckOutcome, "resume" | "checkedKeys" | "attemptedLaunches" | "remaining" | "attemptCounts">): GameCheckOutcome {
   return { ...outcome, ...progress };
 }
 

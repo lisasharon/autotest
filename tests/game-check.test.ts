@@ -4,13 +4,13 @@ import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
-import { assessLaunchSignals, canLaunchGame, capWait, cardFromGameLink, cardsFromVisible, catalogAdvance, catalogCoverage, catalogFailureReason, catalogPageKey, classifyCatalogStatus, classifySurfaceCard, clampGameCount, decideHref, formatCatalogAmount, formatCheckEvidence, gameCheckLimits, gameCheckStallLimitMs, interpretCards, isAllowedGameHost, judgeEntry, observationFromUrl, parseCatalogProgress, parsePatrolOptions, requestGroup, requestPurpose, sampleCardsPerVendor, selectCatalogLinks, vendorRuleCovers, type CheckEvidence } from "@/lib/game-catalog";
+import { appendLaunchMeta, assessLaunchSignals, beginIframeDocument, buildLaunchMeta, canLaunchGame, capWait, cardFromCatalogGame, cardFromGameLink, cardsFromVisible, catalogAdvance, catalogCoverage, catalogFailureReason, catalogPageKey, classifyCatalogStatus, classifySurfaceCard, clampGameCount, completeIframeDocument, decideHref, failIframeDocument, formatCatalogAmount, formatCheckEvidence, frameEndpoint, gameCheckLimits, gameCheckStallLimitMs, iframeFailureApplies, interpretCards, isAllowedGameHost, judgeEntry, observationFromUrl, parseCatalogProgress, parsePatrolOptions, publicFrameUrl, publishIframeLoads, readLaunchRoute, requestGroup, requestPurpose, resolveIframeLoad, sampleCardsPerVendor, selectCatalogLinks, vendorRuleCovers, visibleStoredRequests, type CheckEvidence } from "@/lib/game-catalog";
 import { assessLaunchTeaching, suggestEntryLocator } from "@/lib/game-criteria";
 import { accumulatePages, catalogIntegrity, catalogSnapshotFile, catalogSummary, confirmAccumulatedList, confirmEmptyCategory, decideCatalogDepth, frontPageListKey, isLobbyFrontPage, loadMoreBudget, menuReport, providerCodesFromAnchors, readFrontPageList, reconcileCatalog, type GameCatalogFile } from "@/lib/game-list-sync";
 import { assertNoCoordinateRule, buildSurfaceReport, classifyControl, redactSurfaceText } from "@/lib/game-surface";
 import { visionFromPixels } from "@/lib/screenshot-judge";
 import { collectStartBlockers, ruleGapMessage, teachingCollection } from "@/lib/game-rule-state";
-import { classifyDisplayedResult, gameRowId, gamesToTsv, parseDiscoveryCommand, presentDiscovery, reportHeadings } from "@/lib/game-discovery-view";
+import { classifyDisplayedResult, gameRowId, gamesToTsv, parseDiscoveryCommand, presentCheckResults, presentDiscovery, reportHeadings } from "@/lib/game-discovery-view";
 import { decryptLoginState } from "@/lib/login-grant-crypto";
 import { prisma, type AppUser } from "@/lib/prisma";
 import { applyLoginWaitIfDue, authorizeManualLogin, beginManualLogin, closeLiveLogins, closeOwnedBrowser, completeLoopbackLoginForTest, describeGrantSession, hasLiveLogin, liveSession, parkLiveForTest, reconnectOwnedLogin, restoreLiveForTest, revokeManualLogin, touchGrantClock } from "@/runner/game-login";
@@ -1929,7 +1929,7 @@ describe("游戏接入检查", () => {
     const report = await getGameCheck(member, created.item.id);
     const item = report.item.items.find((row) => row.gameKey === "leave");
     expect(item?.summary).toContain("站点已离开游戏路由");
-    expect(item?.summary).toContain("巡检器没有再跳转");
+    expect(item?.summary).not.toContain("巡检器没有再跳转");
     expect(item?.summary).not.toContain("加载超时");
     expect(item?.entryPath).toBe("/casino/game/leave-1");
     expect(item?.evidence).toContain("离开前 /casino/game/leave-1");
@@ -1954,7 +1954,7 @@ describe("游戏接入检查", () => {
     const report = await getGameCheck(member, created.item.id);
     const byKey = Object.fromEntries(report.item.items.map((item) => [item.gameKey, item]));
     expect(byKey.gray.summary).toContain("加载超时");
-    expect(byKey.gray.summary).toContain("巡检器返回目录");
+    expect(byKey.gray.summary).not.toContain("巡检器返回目录");
     expect(byKey.gray.summary).not.toContain("站点已离开游戏路由");
     expect(byKey.gray.summary).not.toContain("进入成功");
     expect(byKey.gray.hasScreenshot).toBe(true);
@@ -2088,4 +2088,213 @@ describe("游戏接入检查", () => {
       delete process.env.GAME_CHECK_BATCH_SIZE;
     }
   }, 90_000);
+});
+
+describe("启动元数据", () => {
+  const gameUrl = "https://betbus.example/casino/game/2347369-1-reel-candy-spins?gameCode=Tower_1ReelCandySpins&gameName=1+Reel+-+Candy+Spins&gameId=2347369&providerCode=SG&token=secret&session=abc";
+
+  it("目录 gameCode 进入游戏卡片", () => {
+    const card = cardFromCatalogGame({
+      gameId: "2347369",
+      gameCode: "Tower_1ReelCandySpins",
+      name: "1 Reel - Candy Spins",
+      providerCode: "SG",
+      entryPath: "/casino/game/2347369-1-reel-candy-spins",
+      foundInCategories: ["all"],
+      status: "1",
+      providerStatus: "1",
+    });
+    expect(card.gameKey).toBe("2347369");
+    expect(card.gameCode).toBe("Tower_1ReelCandySpins");
+    expect(card.href).toBe("/casino/game/2347369-1-reel-candy-spins");
+  });
+
+  it("只保留白名单查询参数", () => {
+    const read = readLaunchRoute(gameUrl);
+    expect(read.pathGameId).toBe("2347369");
+    expect(read.queryGameId).toBe("2347369");
+    expect(read.routeGameCode).toBe("Tower_1ReelCandySpins");
+    expect(read.routeGameName).toBe("1 Reel - Candy Spins");
+    expect(read.routeProviderCode).toBe("SG");
+    const text = JSON.stringify(read);
+    expect(text).not.toContain("token");
+    expect(text).not.toContain("secret");
+    expect(text).not.toContain("session");
+  });
+
+  it("路径 ID 与目录一致时不冲突，查询参数 ID 不一致时单独标出", () => {
+    const input = {
+      catalogGameId: "2347369",
+      catalogGameCode: "Tower_1ReelCandySpins",
+      pathGameId: "2347369",
+      queryGameId: "2347369",
+      routeGameName: "1 Reel - Candy Spins",
+      routeGameCode: "Tower_1ReelCandySpins",
+      routeProviderCode: "SG",
+      iframes: [],
+    };
+    const same = buildLaunchMeta(input);
+    expect(same.idConflict).toBe(false);
+    expect(same.queryIdConflict).toBe(false);
+    expect(same.routeGameId).toBe("2347369");
+    expect(same.queryGameId).toBe("2347369");
+
+    const pathDiffers = buildLaunchMeta({ ...input, pathGameId: "999" });
+    expect(pathDiffers.idConflict).toBe(true);
+    expect(pathDiffers.queryIdConflict).toBe(false);
+    expect(pathDiffers.routeGameId).toBe("999");
+    expect(pathDiffers.queryGameId).toBe("2347369");
+
+    const queryDiffers = buildLaunchMeta({ ...input, queryGameId: "888" });
+    expect(queryDiffers.idConflict).toBe(false);
+    expect(queryDiffers.queryIdConflict).toBe(true);
+    expect(queryDiffers.routeGameId).not.toBe(queryDiffers.queryGameId);
+  });
+
+  it("没有路径 ID 时 idConflict 为 null", () => {
+    const meta = buildLaunchMeta({
+      catalogGameId: "2347369",
+      catalogGameCode: null,
+      pathGameId: null,
+      queryGameId: null,
+      routeGameName: null,
+      routeGameCode: null,
+      routeProviderCode: null,
+      iframes: [],
+    });
+    expect(meta.idConflict).toBeNull();
+    expect(meta.queryIdConflict).toBeNull();
+    expect(meta.catalogGameCode).toBeNull();
+    expect(meta.routeGameId).toBeNull();
+    expect(meta.iframeCount).toBe(0);
+  });
+
+  it("iframe 地址按现有规则脱敏，加载状态不把出现当成成功", () => {
+    const redacted = publicFrameUrl("https://vendor.example/launch/session/abc?token=secret");
+    expect(redacted).not.toContain("token");
+    expect(redacted).not.toContain("secret");
+    expect(redacted).toContain("[已脱敏]");
+    const endpoint = frameEndpoint(redacted);
+    expect(endpoint.host).toBe("vendor.example");
+    expect(endpoint.path).toContain("[已脱敏]");
+    expect(frameEndpoint("about:blank")).toEqual({ host: null, path: null });
+    expect(resolveIframeLoad({ observed: "UNKNOWN", budgetEnded: false })).toBe("UNKNOWN");
+    expect(resolveIframeLoad({ observed: "UNKNOWN", budgetEnded: true })).toBe("TIMEOUT");
+    expect(resolveIframeLoad({ observed: "SUCCESS", budgetEnded: true })).toBe("SUCCESS");
+    expect(resolveIframeLoad({ observed: "FAILED", budgetEnded: false })).toBe("FAILED");
+  });
+
+  it("launch-meta 追加在原有记录之后，且只保留一条", () => {
+    const request = { method: "GET", path: "/game/api/v1/frontPage/casino", status: 200, durationMs: 12 };
+    const surface = { kind: "surface", note: "界面" };
+    const evidence = { kind: "evidence", reason: "已记录" };
+    const meta = buildLaunchMeta({
+      catalogGameId: "1",
+      catalogGameCode: "code",
+      pathGameId: "1",
+      queryGameId: null,
+      routeGameName: null,
+      routeGameCode: null,
+      routeProviderCode: null,
+      iframes: [{ host: "vendor.example", path: "/play", load: "SUCCESS" }, { host: null, path: null, load: "UNKNOWN" }],
+    });
+    const notes = appendLaunchMeta([request, surface, evidence], meta);
+    expect(notes[0]).toBe(request);
+    expect(notes[1]).toBe(surface);
+    expect(notes[2]).toBe(evidence);
+    expect(notes.filter((note) => note && typeof note === "object" && (note as { kind?: string }).kind === "launch-meta")).toHaveLength(1);
+    expect(appendLaunchMeta(notes, meta)).toHaveLength(notes.length);
+    expect(meta.iframeCount).toBe(2);
+    const capped = buildLaunchMeta({
+      catalogGameId: "1",
+      pathGameId: "1",
+      queryGameId: null,
+      routeGameName: null,
+      routeGameCode: null,
+      routeProviderCode: null,
+      iframes: Array.from({ length: 8 }, () => ({ host: "h", path: "/p", load: "UNKNOWN" as const })),
+    });
+    expect(capped.iframeCount).toBe(6);
+    expect(capped.iframes).toHaveLength(6);
+  });
+
+  it("展示层跳过 launch-meta，旧记录没有它时仍显示原来的请求", () => {
+    const request = { method: "POST", path: "/game/api/v1/frontPage/casino/provider/SG", status: 200, durationMs: 20 };
+    const meta = { kind: "launch-meta", catalogGameCode: "Tower_1ReelCandySpins", routeGameId: "2347369", idConflict: false, iframeCount: 0, iframes: [] };
+    expect(visibleStoredRequests([request, meta, { kind: "surface", frames: [] }])).toEqual([request]);
+    expect(visibleStoredRequests([request])).toEqual([request]);
+    const parsed = parseDiscoveryCommand({ section: "results", page: 1, pageSize: 10 });
+    if ("error" in parsed) throw new Error(parsed.error);
+    const view = presentCheckResults([
+      { name: "1 Reel - Candy Spins", gameKey: "2347369", vendor: "SG", catalogStatus: "OPEN", checkStatus: "PASSED", summary: "进入成功，未执行投注", durationMs: 1000, network: [request, meta] },
+    ], parsed.command);
+    expect(view.items[0]?.requestSummary).toContain("/game/api/v1/frontPage/casino/provider/SG");
+    expect(view.items[0]?.requestSummary).not.toContain("launch-meta");
+    expect(view.items[0]?.requestSummary).not.toContain("Tower_1ReelCandySpins");
+    const legacy = presentCheckResults([
+      { name: "旧记录", gameKey: "1", vendor: "SG", catalogStatus: "OPEN", checkStatus: "FAILED", summary: "进入失败", durationMs: 10, network: [request] },
+    ], parsed.command);
+    expect(legacy.items[0]?.requestSummary).toContain("/game/api/v1/frontPage/casino/provider/SG");
+    expect(legacy.items[0]?.resultLabel).toBe("进入失败");
+  });
+
+  it("iframe 加载轮次：再次导航不继承 SUCCESS，迟到的上一代 Promise 不能改写", () => {
+    const first = frameEndpoint(publicFrameUrl("https://vendor.example/launch/first"));
+    let note = beginIframeDocument(null, { host: null, path: null }, false);
+    const blankGeneration = note.generation;
+    note = completeIframeDocument(note, blankGeneration, { host: null, path: null }, false);
+    expect(note.load).toBe("UNKNOWN");
+    note = beginIframeDocument(note, first, true);
+    const firstGeneration = note.generation;
+    const blankLate = completeIframeDocument(note, blankGeneration, first, true);
+    expect(blankLate.load).toBe("UNKNOWN");
+    note = completeIframeDocument(blankLate, firstGeneration, first, true);
+    expect(note.load).toBe("SUCCESS");
+    expect(note.generation).toBe(firstGeneration);
+
+    const second = frameEndpoint(publicFrameUrl("https://vendor.example/launch/second"));
+    const navigating = beginIframeDocument(note, second, true);
+    expect(navigating.generation).not.toBe(firstGeneration);
+    expect(navigating.load).toBe("UNKNOWN");
+    expect(navigating.host).toBe("vendor.example");
+    expect(navigating.path).toBe("/launch/second");
+    expect(publishIframeLoads([navigating], false)).toEqual([
+      { host: "vendor.example", path: "/launch/second", load: "UNKNOWN" },
+    ]);
+    const sameFrame = beginIframeDocument(navigating, second, false);
+    expect(sameFrame.generation).toBe(navigating.generation);
+    expect(sameFrame.load).toBe("UNKNOWN");
+
+    const stale = completeIframeDocument(sameFrame, firstGeneration, first, true);
+    expect(stale.load).toBe("UNKNOWN");
+    expect(stale.path).toBe("/launch/second");
+    expect(stale.generation).toBe(navigating.generation);
+
+    const ready = completeIframeDocument(stale, navigating.generation, second, true);
+    expect(ready.load).toBe("SUCCESS");
+    expect(ready.path).toBe("/launch/second");
+    expect(publishIframeLoads([ready], true)).toEqual([
+      { host: "vendor.example", path: "/launch/second", load: "SUCCESS" },
+    ]);
+  });
+
+  it("iframe 加载轮次：异常出口沿用预算状态，文档失败保持 FAILED", () => {
+    const pending = { host: "vendor.example", path: "/launch/pending", load: "UNKNOWN" as const };
+    expect(publishIframeLoads([pending], true)[0]?.load).toBe("TIMEOUT");
+    expect(publishIframeLoads([pending], false)[0]?.load).toBe("UNKNOWN");
+
+    let note = beginIframeDocument(null, { host: "vendor.example", path: "/launch/pending" }, false);
+    note = failIframeDocument(note, note.generation);
+    expect(note.load).toBe("FAILED");
+    expect(completeIframeDocument(note, note.generation, { host: "vendor.example", path: "/launch/pending" }, true).load).toBe("FAILED");
+    expect(publishIframeLoads([note], true)[0]?.load).toBe("FAILED");
+    expect(publishIframeLoads([note], false)[0]?.load).toBe("FAILED");
+
+    const moved = beginIframeDocument(note, { host: "vendor.example", path: "/launch/next" }, true);
+    expect(moved.load).toBe("UNKNOWN");
+    expect(failIframeDocument(moved, note.generation).load).toBe("UNKNOWN");
+    expect(iframeFailureApplies("https://vendor.example/launch/next", "https://vendor.example/launch/pending", true)).toBe(false);
+    expect(iframeFailureApplies("https://vendor.example/launch/next", "https://vendor.example/launch/next", false)).toBe(true);
+    expect(iframeFailureApplies("about:blank", "https://vendor.example/launch/next", false)).toBe(true);
+  });
 });

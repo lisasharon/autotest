@@ -1,4 +1,5 @@
-import { canLaunchGame, requestGroup, statusBasis, type CatalogStatus, type RequestPhase, type RequestPurpose } from "@/lib/game-catalog";
+import { canLaunchGame, isAuxiliaryNetworkNote, requestGroup, statusBasis, type CatalogStatus, type RequestPhase, type RequestPurpose } from "@/lib/game-catalog";
+import { LAUNCH_STAGES, type LaunchStage } from "@/lib/game-launch-state";
 import { formatTime } from "@/lib/labels";
 
 export const PAGE_SIZES = [10, 20, 50] as const;
@@ -234,11 +235,23 @@ export function catalogStateLabel(status: CatalogStatus) {
   return "页面未标注状态";
 }
 
-export function checkStateLabel(input: { checkStatus?: string; skipReason?: string; catalogStatus?: string; summary?: string; durationMs?: number | null; evidence?: string }) {
+export function checkStateLabel(input: { checkStatus?: string; skipReason?: string; catalogStatus?: string; summary?: string; durationMs?: number | null; evidence?: string; launchStage?: LaunchStage | null }) {
   return classifyDisplayedResult(input).resultLabel;
 }
 
-export function classifyDisplayedResult(input: { checkStatus?: string; skipReason?: string; summary?: string; catalogStatus?: string; durationMs?: number | null; evidence?: string; screenshotPath?: string }) {
+function isLaunchStage(value: unknown): value is LaunchStage {
+  return typeof value === "string" && (LAUNCH_STAGES as readonly string[]).includes(value);
+}
+
+export function displayedLaunchStage(row: { launchStage?: unknown; network?: unknown }): LaunchStage | null | undefined {
+  if ("launchStage" in row) return isLaunchStage(row.launchStage) ? row.launchStage : null;
+  if (!Array.isArray(row.network)) return undefined;
+  const meta = row.network.find((note) => note && typeof note === "object" && (note as { kind?: string }).kind === "launch-meta") as { launch?: { stage?: unknown } } | undefined;
+  if (!meta) return undefined;
+  return isLaunchStage(meta.launch?.stage) ? meta.launch.stage : null;
+}
+
+export function classifyDisplayedResult(input: { checkStatus?: string; skipReason?: string; summary?: string; catalogStatus?: string; durationMs?: number | null; evidence?: string; screenshotPath?: string; launchStage?: LaunchStage | null }) {
   const status = input.checkStatus || "";
   const reason = `${input.skipReason || ""} ${input.summary || ""}`;
   const catalog = input.catalogStatus || "";
@@ -250,12 +263,12 @@ export function classifyDisplayedResult(input: { checkStatus?: string; skipReaso
   if (!attempted) return { result: "UNCHECKED" as const, resultLabel: "未检查", executed: false };
   if (status === "CHECKING" || status === "RUNNING") return { result: "CHECKING" as const, resultLabel: "检查中", executed: true };
   if (/等待继续确认|需要人工继续/.test(reason)) return { result: "NEEDS_HUMAN" as const, resultLabel: "需要人工继续", executed: true };
-  if (/超时/.test(`${reason} ${input.evidence || ""}`)) return { result: "TIMEOUT" as const, resultLabel: "加载超时", executed: true };
+  const text = `${reason} ${input.evidence || ""}`;
+  if (/加载超时/.test(reason)) return { result: "TIMEOUT" as const, resultLabel: "加载超时", executed: true };
   if (/站点已离开游戏路由/.test(reason)) return { result: "LEFT" as const, resultLabel: "站点已离开", executed: true };
   if (/游戏入口已打开|入口已打开/.test(reason)) return { result: "NEEDS_HUMAN" as const, resultLabel: "游戏入口已打开", executed: true };
   if (status === "NEEDS_HUMAN") return { result: "NEEDS_HUMAN" as const, resultLabel: "待人工确认", executed: true };
   if (status === "PASSED") {
-    const text = `${input.summary || ""} ${input.evidence || ""}`;
     if (/入口已打开/.test(text) && !/进入成功|画面已就绪|界面已渲染|游戏主体已渲染|游戏主体已就绪/.test(text)) return { result: "NEEDS_HUMAN" as const, resultLabel: "游戏入口已打开", executed: true };
     return { result: "PASSED" as const, resultLabel: "进入成功", executed: true };
   }
@@ -279,12 +292,12 @@ export type CheckTally = {
 export function tallyCheckResults(rows: Array<{ resultLabel: string }>): CheckTally {
   const tally: CheckTally = { total: rows.length, checked: 0, passed: 0, opened: 0, failed: 0, timeout: 0, skipped: 0, needsHuman: 0, unchecked: 0, checking: 0, left: 0 };
   for (const row of rows) {
-    if (row.resultLabel === "进入成功" || row.resultLabel === "画面已就绪") { tally.passed += 1; tally.checked += 1; }
+    if (row.resultLabel === "进入成功" || row.resultLabel === "画面已就绪" || row.resultLabel === "启动成功") { tally.passed += 1; tally.checked += 1; }
     else if (row.resultLabel === "入口已打开" || row.resultLabel === "游戏入口已打开") { tally.opened += 1; tally.checked += 1; }
-    else if (row.resultLabel === "加载超时" || row.resultLabel === "超时") { tally.timeout += 1; tally.checked += 1; }
+    else if (row.resultLabel === "加载超时" || row.resultLabel === "超时" || row.resultLabel === "启动超时") { tally.timeout += 1; tally.checked += 1; }
     else if (row.resultLabel === "站点已离开") { tally.left += 1; tally.checked += 1; }
-    else if (row.resultLabel === "进入失败") { tally.failed += 1; tally.checked += 1; }
-    else if (row.resultLabel === "待确认" || row.resultLabel === "待人工确认" || row.resultLabel === "需要人工继续") { tally.needsHuman += 1; tally.checked += 1; }
+    else if (row.resultLabel === "进入失败" || row.resultLabel === "定位失败" || row.resultLabel === "没找到卡片" || row.resultLabel === "启动失败") { tally.failed += 1; tally.checked += 1; }
+    else if (row.resultLabel === "待确认" || row.resultLabel === "待人工确认" || row.resultLabel === "需要人工继续" || row.resultLabel === "未确认") { tally.needsHuman += 1; tally.checked += 1; }
     else if (row.resultLabel === "检查中") { tally.checking += 1; tally.checked += 1; }
     else if (row.resultLabel === "已跳过") tally.skipped += 1;
     else tally.unchecked += 1;
@@ -335,8 +348,8 @@ function normalizeGames(value: unknown, confirmed: Set<string>): DiscoveryGameRo
       foundVia: row.foundVia === "页面链接" || row.foundVia === "页面卡片" ? row.foundVia : "页面渲染",
       recognition: cell(row.recognition),
       discoveredAt: cell(row.discoveredAt),
-      checkResult: checkStateLabel({ checkStatus: String(row.checkStatus || ""), skipReason: cell(row.skipReason), summary: cell(row.summary), catalogStatus, durationMs: row.durationMs == null ? null : Number(row.durationMs), evidence: cell(row.evidence) }),
-      checkedAt: classifyDisplayedResult({ checkStatus: String(row.checkStatus || ""), skipReason: cell(row.skipReason), summary: cell(row.summary), catalogStatus, durationMs: row.durationMs == null ? null : Number(row.durationMs), evidence: cell(row.evidence) }).executed ? cell(row.checkedAt || row.discoveredAt) : "",
+      checkResult: checkStateLabel({ checkStatus: String(row.checkStatus || ""), skipReason: cell(row.skipReason), summary: cell(row.summary), catalogStatus, durationMs: row.durationMs == null ? null : Number(row.durationMs), evidence: cell(row.evidence), launchStage: displayedLaunchStage(row) }),
+      checkedAt: classifyDisplayedResult({ checkStatus: String(row.checkStatus || ""), skipReason: cell(row.skipReason), summary: cell(row.summary), catalogStatus, durationMs: row.durationMs == null ? null : Number(row.durationMs), evidence: cell(row.evidence), launchStage: displayedLaunchStage(row) }).executed ? cell(row.checkedAt || row.discoveredAt) : "",
       executable: canLaunchGame(catalogStatus, isConfirmed),
       confirmed: isConfirmed,
     }];
@@ -425,6 +438,8 @@ export type CheckResultRow = {
   evidence: string;
   requestSummary: string;
   failureReason: string;
+  resultDetail: string;
+  category: string;
   checkedAt: string;
   hasScreenshot: boolean;
   stage: string;
@@ -553,8 +568,8 @@ export function presentCheckResults(items: unknown, command: DiscoveryCommand) {
 }
 
 function resultsToTsv(rows: CheckResultRow[]) {
-  const header = ["游戏名称", "游戏 ID", "厂商", "检查前状态", "进入结果", "耗时", "页面/加载证据", "相关请求摘要", "失败原因", "检查时间"];
-  const lines = rows.map((row) => [row.name, row.gameKey, row.vendor, row.preStatus, row.resultLabel, row.durationMs ?? "", row.evidence, row.requestSummary, row.failureReason, row.checkedAt].map(cell).join("\t"));
+  const header = ["游戏名称", "游戏 ID", "厂商", "分类", "检查前状态", "进入结果", "结果说明", "耗时", "页面/加载证据", "相关请求摘要", "失败原因", "检查时间"];
+  const lines = rows.map((row) => [row.name, row.gameKey, row.vendor, row.category, row.preStatus, row.resultLabel, row.resultDetail, row.durationMs ?? "", row.evidence, row.requestSummary, row.failureReason, row.checkedAt].map(cell).join("\t"));
   return [header.join("\t"), ...lines].join("\n");
 }
 
@@ -572,13 +587,14 @@ function normalizeResults(value: unknown): CheckResultRow[] {
       durationMs: row.durationMs == null ? null : Number(row.durationMs),
       evidence: cell(row.evidence),
       screenshotPath: cell(row.screenshotPath),
+      launchStage: displayedLaunchStage(row),
     });
     const result = shown.result;
     const resultLabel = shown.resultLabel;
     const requests = Array.isArray(row.network) ? row.network.flatMap((note) => {
       if (!note || typeof note !== "object") return [];
       const request = note as { kind?: string; method?: string; path?: string; status?: number };
-      if (request.kind === "surface" || request.kind === "evidence") return [];
+      if (isAuxiliaryNetworkNote(request.kind)) return [];
       const requestPath = cell(request.path).split("?")[0];
       if (!requestPath || /token|cookie|password|otp/.test(requestPath)) return [];
       return [`${cell(request.method)} ${requestPath} ${Number(request.status || 0) || ""}`.trim()];
@@ -592,6 +608,7 @@ function normalizeResults(value: unknown): CheckResultRow[] {
       name: cell(row.name),
       gameKey: cell(row.gameKey),
       vendor: cell(row.vendor),
+      category: cell(row.category),
       catalogStatus: normalizeStatus(String(row.catalogStatus || "")),
       preStatus: statusText(normalizeStatus(String(row.catalogStatus || ""))),
       result,
@@ -601,6 +618,7 @@ function normalizeResults(value: unknown): CheckResultRow[] {
       stage: stage || (result === "PASSED" ? "界面已渲染" : ""),
       requestSummary: requests.join("；"),
       failureReason: shown.executed && result !== "PASSED" && result !== "CHECKING" ? cell([evidenceNote?.stage ? `失败阶段：${evidenceNote.stage}` : "", evidenceNote?.reason || row.skipReason || summary].filter(Boolean).join("。")) : "",
+      resultDetail: "",
       checkedAt: shown.executed ? cell(row.discoveredAt || row.createdAt) : "",
       hasScreenshot: Boolean(row.screenshotPath) && !String(row.screenshotPath).includes(".."),
     }];

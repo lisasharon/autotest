@@ -862,7 +862,6 @@ export function countCards(cards: GameCard[]) {
   };
 }
 
-
 const LAUNCH_QUERY_KEYS = new Set(["gameId", "gameName", "gameCode", "providerCode"]);
 
 export type LaunchRouteRead = {
@@ -917,6 +916,11 @@ export function queryIdConflict(catalogGameId: string, queryGameId: string | nul
 
 export type IframeLoad = "SUCCESS" | "FAILED" | "TIMEOUT" | "UNKNOWN";
 
+export function resolveIframeLoad(input: { observed: "SUCCESS" | "FAILED" | "UNKNOWN"; budgetEnded: boolean }): IframeLoad {
+  if (input.observed === "SUCCESS" || input.observed === "FAILED") return input.observed;
+  return input.budgetEnded ? "TIMEOUT" : "UNKNOWN";
+}
+
 export type IframeCycle = {
   host: string | null;
   path: string | null;
@@ -957,6 +961,53 @@ export function completeIframeDocument(
     path: known ? endpoint.path : note.path,
     load: "SUCCESS",
   };
+}
+
+/** 文档请求失败只记在当前这一代。上一代的失败事件不改新文档。 */
+export function failIframeDocument(note: IframeCycle, generation: number): IframeCycle {
+  if (note.generation !== generation) return note;
+  return { ...note, load: "FAILED" };
+}
+
+export function iframeFailureApplies(seenUrl: string, failedUrl: string, retiredUrl = false) {
+  if (!failedUrl) return false;
+  if (retiredUrl && failedUrl !== seenUrl) return false;
+  return true;
+}
+
+export function publishIframeLoads(
+  notes: Array<{ host: string | null; path: string | null; load: "SUCCESS" | "FAILED" | "UNKNOWN" }>,
+  budgetEnded: boolean,
+): LaunchIframe[] {
+  return notes.map((note) => ({
+    host: note.host,
+    path: note.path,
+    load: resolveIframeLoad({ observed: note.load, budgetEnded }),
+  }));
+}
+
+export function publicFrameUrl(raw: string) {
+  if (!raw || raw === "about:blank") return raw || "";
+  try {
+    const url = new URL(raw, "http://local");
+    const secret = /token|cookie|password|passwd|secret|auth|session|bearer|otp|authorization|balance/i.test(`${url.pathname}${url.search}`);
+    const path = secret ? `${url.pathname.split("/").slice(0, 2).join("/")}/[已脱敏]` : url.pathname;
+    return `${url.origin === "http://local" ? "" : url.origin}${path}`.slice(0, 180);
+  } catch {
+    return raw.split("?")[0].slice(0, 180);
+  }
+}
+
+export function frameEndpoint(redacted: string): { host: string | null; path: string | null } {
+  if (!redacted || redacted === "about:blank") return { host: null, path: null };
+  if (redacted.startsWith("/")) return { host: null, path: redacted };
+  try {
+    const url = new URL(redacted);
+    const path = redacted.startsWith(url.origin) ? redacted.slice(url.origin.length) || "/" : url.pathname;
+    return { host: url.host || null, path: path || null };
+  } catch {
+    return { host: null, path: null };
+  }
 }
 
 export type LaunchIframe = { host: string | null; path: string | null; load: IframeLoad };
@@ -1003,6 +1054,26 @@ export function buildLaunchMeta(input: {
   };
   if (input.launch) meta.launch = input.launch;
   return meta;
+}
+
+export function appendLaunchMeta(notes: unknown[], meta: LaunchMeta | null): unknown[] {
+  if (!meta) return notes;
+  if (notes.some((note) => note && typeof note === "object" && (note as { kind?: string }).kind === "launch-meta")) return notes;
+  return [...notes, meta];
+}
+
+export function isAuxiliaryNetworkNote(kind: string | undefined) {
+  return kind === "surface" || kind === "evidence" || kind === "launch-meta";
+}
+
+export function visibleStoredRequests(network: unknown): Array<{ method: string; path: string; status: number; durationMs: number }> {
+  if (!Array.isArray(network)) return [];
+  return network.flatMap((note) => {
+    if (!note || typeof note !== "object") return [];
+    const row = note as { kind?: string; method?: string; path?: string; status?: number; durationMs?: number };
+    if (isAuxiliaryNetworkNote(row.kind) || !row.path) return [];
+    return [{ method: String(row.method || ""), path: String(row.path).slice(0, 180), status: Number(row.status || 0), durationMs: Number(row.durationMs || 0) }];
+  });
 }
 
 function clean(value: string, max: number) {
