@@ -138,8 +138,23 @@ async function continuePastUnresponsivePage(task: { id: string; catalog: unknown
   const checkpoint = checkpointFrom(catalog);
   const checked = new Set(checkpoint.checkedKeys);
   const patrol = readStoredPatrol(catalog);
-  let source: Array<{ gameKey?: string; name?: string; vendor?: string; catalogStatus?: string; href?: string }> = patrol.samplePlan.length > 0 ? patrol.samplePlan : candidateSnapshot(catalog);
-  if (source.length === 0) {
+  let source: Array<{ gameKey?: string; name?: string; vendor?: string; catalogStatus?: string; href?: string }> = patrol.samplePlan;
+  if (patrol.mode === "selected" && source.length === 0) {
+    const runId = randomUUID();
+    const stopped = await prisma.gameCheckTask.updateMany({
+      where: { id: task.id, status: "RUNNING", finishedAt: null },
+      data: {
+        status: "FAILED",
+        stopKind: "NONE",
+        finishedAt: new Date(),
+        errorMessage: "指定游戏抽查没有可执行的计划，已停止，没有改查其他游戏",
+        catalog: { ...catalog, runId } as Prisma.InputJsonValue,
+      },
+    });
+    return stopped.count > 0;
+  }
+  if (patrol.mode !== "selected" && source.length === 0) source = candidateSnapshot(catalog);
+  if (patrol.mode !== "selected" && source.length === 0) {
     const snapshotId = snapshotIdFrom(catalog);
     if (snapshotId) {
       try {
@@ -167,29 +182,35 @@ async function continuePastUnresponsivePage(task: { id: string; catalog: unknown
     pageGameId = "";
   }
   const onPage = pageGameId ? queue.find((item) => item.gameKey === pageGameId) : undefined;
-  const stuck = onPage || queue.find((item) => !checked.has(item.gameKey || item.name)) || (pageGameId && !checked.has(pageGameId) ? { gameKey: pageGameId, name: pageGameId, vendor: "", href: "", catalogStatus: "UNKNOWN" as const } : undefined);
-  if (stuck) {
-    const key = stuck.gameKey || stuck.name;
-    if (!checked.has(key)) {
-      await persistGameItem(task.id, {
-        name: stuck.name || key,
-        gameKey: stuck.gameKey,
-        vendor: stuck.vendor,
-        catalogStatus: stuck.catalogStatus,
-        statusText: "",
-        checkStatus: "FAILED",
-        durationMs: null,
-        summary: "加载超时",
-        skipReason: "",
-        stopKind: "NONE",
-        screenshotPath: "",
-        entryPath: stuck.href,
-        pageTitle: "",
-        evidence: "这一款页面没有在期限内响应，已记下。继续检查后面的游戏。",
-        network: [],
-      });
-      checked.add(key);
-    }
+  const stuck = onPage || queue.find((item) => !checked.has(item.gameKey || item.name)) || (patrol.mode !== "selected" && pageGameId && !checked.has(pageGameId) ? { gameKey: pageGameId, name: pageGameId, vendor: "", href: "", catalogStatus: "UNKNOWN" as const } : undefined);
+  const stuckKey = stuck ? stuck.gameKey || stuck.name : "";
+  const remainingAfter = queue.filter((item) => {
+    const id = item.gameKey || item.name;
+    if (stuck && stuckKey && !checked.has(stuckKey) && id === stuckKey) return false;
+    return !checked.has(id);
+  }).length;
+  const selectedStop = patrol.mode === "selected" && remainingAfter === 0;
+  if (stuck && stuckKey && !checked.has(stuckKey)) {
+    await persistGameItem(task.id, {
+      name: stuck.name || stuckKey,
+      gameKey: stuck.gameKey,
+      vendor: stuck.vendor,
+      catalogStatus: stuck.catalogStatus,
+      statusText: "",
+      checkStatus: "FAILED",
+      durationMs: null,
+      summary: "加载超时",
+      skipReason: "",
+      stopKind: "NONE",
+      screenshotPath: "",
+      entryPath: stuck.href,
+      pageTitle: "",
+      evidence: patrol.mode === "selected"
+        ? (selectedStop ? "这一款页面没有在期限内响应，已记下。没有下一个指定游戏，抽查停止。" : "这一款页面没有在期限内响应，已记下。继续抽查下一个指定游戏。")
+        : "这一款页面没有在期限内响应，已记下。继续检查后面的游戏。",
+      network: [],
+    });
+    checked.add(stuckKey);
   }
   const remaining = queue.filter((item) => !checked.has(item.gameKey || item.name)).length;
   const runId = randomUUID();
@@ -198,12 +219,22 @@ async function continuePastUnresponsivePage(task: { id: string; catalog: unknown
     runId,
     checkedKeys: [...checked],
     attemptedLaunches: checkpoint.attemptedLaunches + (stuck ? 1 : 0),
-    notice: `${String(catalog.notice || "")} 有一款页面没有在期限内响应，已记下并继续后面的游戏。`.trim(),
+    notice: patrol.mode === "selected"
+      ? (selectedStop
+        ? `${String(catalog.notice || "")} 指定游戏没有在期限内响应，没有下一个指定游戏，抽查停止。`.trim()
+        : `${String(catalog.notice || "")} 指定游戏里有一款没有在期限内响应，已记下，继续下一个指定游戏。`.trim())
+      : `${String(catalog.notice || "")} 有一款页面没有在期限内响应，已记下并继续后面的游戏。`.trim(),
   } as Prisma.InputJsonValue;
-  if (queue.length > 0 && remaining === 0) {
+  if (selectedStop || (queue.length > 0 && remaining === 0)) {
     const finished = await prisma.gameCheckTask.updateMany({
       where: { id: task.id, status: "RUNNING", finishedAt: null },
-      data: { status: "FAILED", stopKind: "NONE", finishedAt: new Date(), errorMessage: null, catalog: nextCatalog },
+      data: {
+        status: "FAILED",
+        stopKind: "NONE",
+        finishedAt: new Date(),
+        errorMessage: selectedStop ? "指定游戏没有在期限内响应，没有下一个指定游戏，抽查已停止" : null,
+        catalog: nextCatalog,
+      },
     });
     return finished.count > 0;
   }
