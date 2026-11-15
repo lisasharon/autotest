@@ -8,7 +8,7 @@ import { GameResultTable } from "@/components/game-result-table";
 import { PageFrame } from "@/components/page-frame";
 import { Alert, Button } from "@/components/ui";
 import { api } from "@/lib/client";
-import { catalogStatusLabel, formatTime, gameItemStatusLabel, gameStopLabel, gameTaskStatusLabel } from "@/lib/labels";
+import { catalogStatusLabel, formatDuration, formatTime, gameItemStatusLabel, gameStopLabel, gameTaskStatusLabel } from "@/lib/labels";
 
 type Item = {
   id: string;
@@ -186,7 +186,7 @@ export default function GameCheckReportPage() {
         <div className="min-w-0 space-y-4">
           <section className="rounded-xl border border-[#e6e9f2] bg-white p-4 text-sm">
             <p className="text-slate-700">{task.project.name} · {task.environment.name}</p>
-            <p className="mt-1 text-slate-500">发起人 {task.startedBy.name} · 开始 {formatTime(task.startedAt)} · 结束 {running ? "进行中" : formatTime(task.finishedAt)}{elapsed != null ? ` · 耗时 ${elapsed} 秒` : ""}</p>
+            <p className="mt-1 text-slate-500">发起人 {task.startedBy.name} · 开始 {formatTime(task.startedAt)} · 结束 {running ? "进行中" : formatTime(task.finishedAt)}{elapsed != null ? ` · 耗时 ${formatDuration(elapsed)}` : ""}</p>
             <div className="mt-3 flex flex-wrap gap-2">
               <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs text-slate-700">目录：{task.catalogState || "未知"}</span>
               <span className={`rounded-full px-2 py-0.5 text-xs ${task.checkState === "已完成" ? "bg-emerald-50 text-emerald-800" : task.checkState === "未开始" ? "bg-amber-50 text-amber-800" : "bg-slate-100 text-slate-700"}`}>检查：{task.checkState || gameTaskStatusLabel[task.status]}</span>

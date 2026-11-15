@@ -222,7 +222,7 @@ export async function runGameCheck(input: {
   const sampledNotice = input.selectionMode === "selected"
     ? `${read.notice} 按指定的 ${queue.length} 款游戏点击卡片进入，不随机抽取。`
     : input.perVendor
-      ? `${read.notice} 每个厂商随机抽取最多 ${input.perVendor} 款，在授权浏览器里点击游戏卡片进入。`
+      ? `${read.notice} 每个厂商优先抽还没检查过的游戏，最多 ${input.perVendor} 款，在授权浏览器里点击游戏卡片进入。`
       : read.notice;
   const recheckKeys = new Set(input.recheckKeys || []);
   const attemptCounts = new Map<string, number>();

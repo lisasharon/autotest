@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { cardFromCatalogGame, choosePatrolQueue, orderSelectedQueue, parsePatrolOptions, patrolRecheckKeys, providerShelfPath, resolveStoredPatrolMode, SELECTED_RECHECK_LIMIT, selectedGamePlan, selectedLaunchAllowance, selectedLobbyPath, validateSelectedSamplePlan } from "@/lib/game-catalog";
+import { cardFromCatalogGame, choosePatrolQueue, orderSelectedQueue, parsePatrolOptions, patrolRecheckKeys, providerShelfPath, resolveStoredPatrolMode, SELECTED_RECHECK_LIMIT, selectedGamePlan, selectedLaunchAllowance, selectedLobbyPath, validateSelectedSamplePlan, vendorSamplePlan } from "@/lib/game-catalog";
 import { buildVendorClickQueue } from "@/runner/game-check-runner";
 import { canStartSelectedSpot, clearSpotGames, filterSpotGames, selectShownGames, spotSelectAllGate, spotSelectionCount, switchSpotMode, toggleSpotGame, type SpotGame } from "@/lib/spot-check-selection";
 
@@ -68,6 +68,23 @@ describe("指定游戏抽查", () => {
     expect(random).toHaveLength(1);
     expect(random[0]?.catalogPath).toBe("/casino/category/provider/PP");
     expect(random[0]?.gameKey).toBe("2346203");
+  });
+
+  it("厂商抽查先抽没查过的，查完才回头抽旧的", () => {
+    const games = [
+      { gameId: "a1", name: "已查", providerCode: "TADA", entryPath: "/casino/game/a1", status: "1" },
+      { gameId: "a2", name: "未查甲", providerCode: "TADA", entryPath: "/casino/game/a2", status: "1" },
+      { gameId: "a3", name: "未查乙", providerCode: "TADA", entryPath: "/casino/game/a3", status: "1" },
+      { gameId: "a1", name: "已查重复", providerCode: "TADA", entryPath: "/casino/game/a1", status: "1" },
+      { gameId: "b1", name: "另一家已查", providerCode: "PP", entryPath: "/casino/game/b1", status: "1" },
+      { gameId: "m1", name: "维护中", providerCode: "TADA", entryPath: "/casino/game/m1", status: "1", maintenanceVisible: true },
+    ];
+    const plan = vendorSamplePlan(games, "/casino", 1, new Set(["a1", "b1"]), () => 0);
+    expect(plan.map((card) => card.gameKey)).toEqual(["a3", "b1"]);
+    expect(plan[0]).toMatchObject({ vendor: "TADA", catalogPath: "/casino/category/provider/TADA" });
+    expect(plan[1]).toMatchObject({ vendor: "PP", catalogPath: "/casino/category/provider/PP" });
+    const again = vendorSamplePlan(games, "/casino", 1, new Set(["a1", "a2", "a3", "b1"]), () => 0);
+    expect(again.map((card) => card.gameKey)).toEqual(["a2", "b1"]);
   });
 
   it("重复 ID 去重，缺失 ID 返回明确错误", () => {

@@ -105,6 +105,18 @@ export const feedbackDecisionLabel = {
   REJECTED: "退回",
 } as const;
 
+export function formatDuration(totalSeconds: number) {
+  const seconds = Math.max(0, Math.floor(totalSeconds));
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  const rest = seconds % 60;
+  const parts: string[] = [];
+  if (hours > 0) parts.push(`${hours}小时`);
+  if (minutes > 0) parts.push(`${minutes}分`);
+  if (rest > 0 || parts.length === 0) parts.push(`${rest}秒`);
+  return parts.join("");
+}
+
 export function formatTime(value?: string | Date | null) {
   if (!value) return "—";
   const date = value instanceof Date ? value : new Date(value);

@@ -1,5 +1,5 @@
 import type { LaunchAttempt } from "@/lib/game-launch-state";
-import { selectedLobbyPath } from "@/lib/selected-lobby-path";
+import { providerShelfPath, selectedLobbyPath } from "@/lib/selected-lobby-path";
 
 export { categoryPageCountsAsCatalog, providerShelfPath, selectedLobbyPath } from "@/lib/selected-lobby-path";
 
@@ -259,7 +259,18 @@ export function selectedLaunchAllowance(input: { attempts: number; recheck: bool
   return "recheck" as const;
 }
 
-export function sampleCardsPerVendor<T extends { vendor: string }>(cards: T[], perVendor: number, random: () => number = Math.random) {
+function shuffleCards<T>(cards: T[], random: () => number) {
+  const copy = [...cards];
+  for (let index = copy.length - 1; index > 0; index -= 1) {
+    const swap = Math.floor(random() * (index + 1));
+    const current = copy[index];
+    copy[index] = copy[swap];
+    copy[swap] = current;
+  }
+  return copy;
+}
+
+export function sampleCardsPerVendor<T extends { vendor: string }>(cards: T[], perVendor: number, random: () => number = Math.random, seen?: (card: T) => boolean) {
   const count = Math.max(1, Math.min(100, Math.floor(perVendor)));
   const groups = new Map<string, T[]>();
   for (const card of cards) {
@@ -270,16 +281,25 @@ export function sampleCardsPerVendor<T extends { vendor: string }>(cards: T[], p
   }
   const selected: T[] = [];
   for (const list of groups.values()) {
-    const copy = [...list];
-    for (let index = copy.length - 1; index > 0; index -= 1) {
-      const swap = Math.floor(random() * (index + 1));
-      const current = copy[index];
-      copy[index] = copy[swap];
-      copy[swap] = current;
-    }
-    selected.push(...copy.slice(0, Math.min(count, copy.length)));
+    const fresh = seen ? list.filter((card) => !seen(card)) : list;
+    const checked = seen ? list.filter((card) => seen(card)) : [];
+    const ordered = [...shuffleCards(fresh, random), ...shuffleCards(checked, random)];
+    selected.push(...ordered.slice(0, Math.min(count, ordered.length)));
   }
   return selected;
+}
+
+export function vendorSamplePlan<T extends { gameId: string; gameCode?: string; name: string; providerCode: string; entryPath: string; foundInCategories?: string[]; status?: string; providerStatus?: string; maintenanceVisible?: boolean }>(games: T[], startPath: string, perVendor: number, seenKeys: ReadonlySet<string> = new Set(), random: () => number = Math.random) {
+  const byId = new Map<string, GameCard>();
+  for (const game of games) {
+    const card = cardFromCatalogGame(game);
+    if (!card.gameKey || byId.has(card.gameKey) || !canLaunchGame(card.catalogStatus)) continue;
+    byId.set(card.gameKey, card);
+  }
+  return sampleCardsPerVendor([...byId.values()], perVendor, random, (card) => seenKeys.has(card.gameKey)).map((card) => {
+    const shelf = providerShelfPath(card.vendor, startPath);
+    return { ...card, catalogPath: shelf && shelf !== startPath ? shelf : startPath };
+  });
 }
 
 export function clampGameCount(value: unknown) {

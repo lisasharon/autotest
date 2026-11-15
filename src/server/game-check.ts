@@ -4,7 +4,7 @@ import path from "node:path";
 import { Prisma } from "@/generated/prisma/client";
 import { artifactDir } from "@/lib/config";
 import { ApiError } from "@/lib/errors";
-import { appendLaunchMeta, BUILTIN_PARSER, clampGameCount, classifySurfaceCard, countCards, GAME_CHECK_LIMITS, gameCheckLimits, gameCheckStallLimitMs, listedCatalogStatus, parsePatrolOptions, patrolRecheckKeys, RECOGNITION_RULE, resolveStoredPatrolMode, selectedGamePlan, validateSelectedSamplePlan, visibleStoredRequests } from "@/lib/game-catalog";
+import { appendLaunchMeta, BUILTIN_PARSER, clampGameCount, classifySurfaceCard, countCards, GAME_CHECK_LIMITS, gameCheckLimits, gameCheckStallLimitMs, listedCatalogStatus, parsePatrolOptions, patrolRecheckKeys, RECOGNITION_RULE, resolveStoredPatrolMode, selectedGamePlan, validateSelectedSamplePlan, vendorSamplePlan, visibleStoredRequests } from "@/lib/game-catalog";
 import { checkCountSummary, checkResultScope, formatCheckProgress, mergeCandidateResults, parseDiscoveryCommand, presentCheckResults, presentDiscovery, publicStopReason, reportHeadings, reportNextAction, tallyStoredResults, type CatalogTotals } from "@/lib/game-discovery-view";
 import { redactText } from "@/lib/logger";
 import { observeGame } from "@/lib/observe-log";
@@ -1194,6 +1194,19 @@ export async function confirmGameCriterion(user: AppUser, input: unknown) {
   return { ...saved, phase: "confirmed" as const, notice: "规则已确认" };
 }
 
+async function previouslyCheckedGameKeys(environmentId: string) {
+  const rows = await prisma.gameCheckItem.findMany({
+    where: {
+      gameKey: { not: "" },
+      checkStatus: { in: ["PASSED", "FAILED", "NEEDS_HUMAN"] },
+      task: { environmentId },
+    },
+    distinct: ["gameKey"],
+    select: { gameKey: true },
+  });
+  return new Set(rows.map((row) => row.gameKey));
+}
+
 export async function createGameCheck(user: AppUser, input: unknown) {
   const body = input && typeof input === "object" ? input as { grantId?: string; maxGames?: number; startPath?: string; launchTimeoutSec?: number; recheckFailed?: boolean; skipPassed?: boolean; snapshotId?: string; mode?: string; gameIds?: unknown } : {};
   const patrol = parsePatrolOptions(body);
@@ -1216,12 +1229,17 @@ export async function createGameCheck(user: AppUser, input: unknown) {
   if (preview.viewKind === "failed" || preview.viewKind === "failed-old") throw new ApiError(400, "这次预览失败，请重新预览目录后再开始");
   const snapshotId = String(preview.snapshotId || "");
   let selectedPlan: Array<{ gameKey: string; name: string; vendor: string; href: string; statusText: string; catalogStatus: string; catalogPath: string; gameCode?: string }> | null = null;
+  let vendorPlan: ReturnType<typeof vendorSamplePlan> | null = null;
   if (patrol.mode === "selected") {
     if (!snapshotId) throw new ApiError(400, "当前目录快照不存在，不能按指定游戏抽查");
     const file = await loadGameCatalog(catalogSnapshotFile(grant.environmentId, snapshotId));
     const built = selectedGamePlan(file?.games || [], patrol.gameIds, startPath);
     if ("error" in built) throw new ApiError(400, built.error);
     selectedPlan = built.plan;
+  } else if (patrol.perVendor && snapshotId) {
+    const file = await loadGameCatalog(catalogSnapshotFile(grant.environmentId, snapshotId));
+    const seen = await previouslyCheckedGameKeys(grant.environmentId);
+    vendorPlan = vendorSamplePlan(file?.games || [], startPath, patrol.perVendor, seen);
   }
   if (preview.needsHuman) throw new ApiError(400, preview.notice || "目录页需要人工处理，不能开始检查");
   const integrity = previewIntegrity(grant.preview);
@@ -1237,7 +1255,7 @@ export async function createGameCheck(user: AppUser, input: unknown) {
   if (patrol.mode === "selected") {
     if (!selectedPlan?.length) throw new ApiError(400, "指定游戏抽查没有可执行的计划，已停止，没有改查其他游戏");
   } else if (candidates < 1) throw new ApiError(400, "没有待验证候选。维护中和关闭的游戏不会打开。");
-  const total = selectedPlan ? selectedPlan.length : patrol.perVendor ? maxGames : requestedCount == null ? Math.min(maxGames, Math.max(1, candidates)) : maxGames;
+  const total = selectedPlan ? selectedPlan.length : vendorPlan?.length ? vendorPlan.length : patrol.perVendor ? maxGames : requestedCount == null ? Math.min(maxGames, Math.max(1, candidates)) : maxGames;
   const task = await prisma.gameCheckTask.create({
     data: {
       projectId: grant.projectId,
@@ -1273,7 +1291,7 @@ export async function createGameCheck(user: AppUser, input: unknown) {
         ruleConfirmed: Boolean(criteria),
         diagnostics: preview.diagnostics,
         integrity,
-        ...(selectedPlan ? { samplePlan: selectedPlan } : {}),
+        ...(selectedPlan ? { samplePlan: selectedPlan } : vendorPlan?.length ? { samplePlan: vendorPlan } : {}),
         patrol: {
           mode: patrol.mode,
           ...(patrol.launchTimeoutMs ? { launchTimeoutMs: patrol.launchTimeoutMs } : {}),
