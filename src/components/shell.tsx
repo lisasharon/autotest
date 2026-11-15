@@ -35,6 +35,7 @@ const groups: Group[] = [
       { href: "/automation/api", label: "接口自动化", mark: "接" },
       { href: "/automation/ui", label: "UI 自动化", mark: "UI" },
       { href: "/automation/games", label: "游戏接入检查", mark: "游" },
+      { href: "/automation/sports", label: "体育投注测试", mark: "体" },
       { href: "/performance/tasks", label: "性能测试", mark: "压" },
     ],
   },

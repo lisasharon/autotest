@@ -141,6 +141,7 @@ model User {
   promptSuggestions AgentPromptSuggestion[]
   loginGrants       LoginGrant[]
   gameChecks        GameCheckTask[]        @relation("GameCheckStarter")
+  sportsBets        SportsBetRun[]         @relation("SportsBetStarter")
   parserRules       GameParserRule[]
   teachingRecords   GameTeachingRecord[]
 
@@ -175,6 +176,7 @@ model Project {
   promptSuggestions AgentPromptSuggestion[]
   loginGrants       LoginGrant[]
   gameChecks        GameCheckTask[]
+  sportsBets        SportsBetRun[]
   parserRules       GameParserRule[]
   teachingRecords   GameTeachingRecord[]
 
@@ -233,6 +235,7 @@ model Environment {
   agentTasks     AgentTask[]
   loginGrants    LoginGrant[]
   gameChecks     GameCheckTask[]
+  sportsBets     SportsBetRun[]
   parserRules    GameParserRule[]
   teachingRecords GameTeachingRecord[]
 
@@ -815,6 +818,7 @@ model LoginGrant {
   environment Environment     @relation(fields: [environmentId], references: [id], onDelete: Cascade)
   user        User            @relation(fields: [userId], references: [id], onDelete: Restrict)
   tasks       GameCheckTask[]
+  sportsBets  SportsBetRun[]
   teachings   GameTeachingRecord[]
 
   @@index([projectId, environmentId, userId])
@@ -942,4 +946,35 @@ model GameTeachingRecord {
   @@index([projectId, environmentId, finishedAt])
   @@index([grantId])
   @@index([userId])
+}
+
+model SportsBetRun {
+  id            String         @id @default(cuid())
+  projectId     String
+  environmentId String
+  startedById   String
+  grantId       String
+  status        GameTaskStatus @default(QUEUED)
+  executionMode String         @default("MOCK")
+  selection     String         @default("")
+  ticketNo      String         @default("")
+  stake         String         @default("")
+  payout        String         @default("")
+  steps         Json?
+  summary       String         @default("") @db.Text
+  errorMessage  String?        @db.Text
+  startedAt     DateTime?
+  finishedAt    DateTime?
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+
+  project     Project     @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  environment Environment @relation(fields: [environmentId], references: [id], onDelete: Restrict)
+  startedBy   User        @relation("SportsBetStarter", fields: [startedById], references: [id], onDelete: Restrict)
+  grant       LoginGrant  @relation(fields: [grantId], references: [id], onDelete: Restrict)
+
+  @@index([projectId, createdAt])
+  @@index([environmentId])
+  @@index([startedById])
+  @@index([grantId])
 }
