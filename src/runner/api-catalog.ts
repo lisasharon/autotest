@@ -77,7 +77,7 @@ export async function buildApiGameCatalog(input: { page: import("playwright").Pa
     directoryProviders = directoryOpened ? (await readProviderDirectory(input.page)).map((item) => ({ ...item, providerStatus: "", gameCounts: null, recognition: "全部厂商列表" })) : [];
     if (!directoryOpened) rejected.push("全部厂商列表没有打开，不以大厅列出的部分厂商为准");
     else if (directoryProviders.length === 0) rejected.push("全部厂商列表页没有厂商入口");
-    const previous = input.baselinePath ? await loadGameCatalog(input.baselinePath) : null;
+    const previous = await loadCatalogBaseline(input.baselinePath);
     const baseline = previous?.games || [];
     const resume = previous?.interrupted === true;
     const deep = process.env.DEEP === "1";
@@ -175,8 +175,38 @@ export async function buildApiGameCatalog(input: { page: import("playwright").Pa
         deep,
       });
       const fallbackPages = ready?.totalRecord != null && ready.pageSize ? Math.ceil(ready.totalRecord / ready.pageSize) : null;
-      const budget = depth === "first" ? 0 : loadMoreBudget(ready?.totalPage ?? null, limits.loadMoreSafetyCap, fallbackPages);
-      await exhaustLoadMore(input.page, limits, () => collectedCount(buckets.get(target.path)), pending, budget, started, limits.catalogWalkMs);
+      const pagesComplete = () => {
+        const current = buckets.get(target.path);
+        return Boolean(current?.totalPage && current.totalPage > 0 && current.pages.size >= current.totalPage);
+      };
+      const budget = depth === "first" ? 0 : loadMoreBudget(ready?.totalPage ?? null, limits.loadMoreSafetyCap, fallbackPages, limits.stallLimit);
+      await exhaustLoadMore(
+        input.page,
+        limits,
+        () => collectedCount(buckets.get(target.path)),
+        pending,
+        budget,
+        started,
+        limits.catalogWalkMs,
+        pagesComplete,
+      );
+      if (depth !== "first" && !pagesComplete()) {
+        await exhaustLoadMore(
+          input.page,
+          limits,
+          () => collectedCount(buckets.get(target.path)),
+          pending,
+          Math.max(limits.stallLimit * 2, 6),
+          started,
+          limits.catalogWalkMs,
+          pagesComplete,
+        );
+      }
+      if (depth !== "first" && !pagesComplete()) {
+        await fillMissingListPages(input.page, input.origin, buckets.get(target.path), pending, limits.catalogScrollGapMs);
+      }
+      await Promise.all([...pending]);
+      await input.page.waitForTimeout(limits.catalogScrollGapMs).catch(() => undefined);
       await Promise.all([...pending]);
       maintenanceText += await countMaintenanceText(input.page);
       const paths = await readEntryPaths(input.page);
@@ -184,6 +214,7 @@ export async function buildApiGameCatalog(input: { page: import("playwright").Pa
       const flags = await readMaintenanceFlags(input.page);
       const progress = parseCatalogProgress(await input.page.locator("body").innerText({ timeout: 1000 }).catch(() => ""));
       const bucket = buckets.get(target.path);
+      backfillMissingPagesFromPrevious(bucket, previous, target);
       const accumulated = accumulatePages([...(bucket?.pages.entries() || [])].map(([pageNum, games]) => ({ pageNum, games })));
       accumulated.games.forEach((game) => { game.maintenanceVisible = flags.get(game.gameId) === true; });
       const cardCount = await input.page.locator("a[href*='/casino/game/']").count().catch(() => 0);
@@ -298,27 +329,161 @@ function collectedCount(bucket: Bucket | undefined) {
   return accumulatePages([...bucket.pages.entries()].map(([pageNum, games]) => ({ pageNum, games }))).games.length;
 }
 
-async function exhaustLoadMore(page: import("playwright").Page, limits: ReturnType<typeof gameCheckLimits>, collected: () => number, pending: Set<Promise<void>>, budget: number, started: number, walkMs: number) {
+async function loadCatalogBaseline(baselinePath?: string) {
+  if (!baselinePath) return null;
+  const previous = await loadGameCatalog(baselinePath);
+  const all = previous?.categories.find((item) => item.kind === "all" || item.slug === "all");
+  if (previous && all?.complete) return previous;
+  try {
+    const { readdir, stat } = await import("node:fs/promises");
+    const { join, dirname } = await import("node:path");
+    const root = dirname(dirname(baselinePath));
+    const entries = await readdir(root, { withFileTypes: true });
+    const candidates: Array<{ path: string; mtime: number }> = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const file = join(root, entry.name, "games.json");
+      try {
+        const info = await stat(file);
+        candidates.push({ path: file, mtime: info.mtimeMs });
+      } catch {
+        /* 跳过没有 games.json 的目录 */
+      }
+    }
+    candidates.sort((a, b) => b.mtime - a.mtime);
+    for (const item of candidates.slice(0, 12)) {
+      const file = await loadGameCatalog(item.path);
+      const coverage = file?.categories.find((row) => row.kind === "all" || row.slug === "all");
+      if (file && coverage?.complete) return file;
+    }
+  } catch {
+    /* 找不到完整旧快照时，仍用当前 baseline */
+  }
+  return previous;
+}
+
+function backfillMissingPagesFromPrevious(
+  bucket: Bucket | undefined,
+  previous: GameCatalogFile | null,
+  target: { kind: "all" | "category" | "provider"; slug: string; path: string },
+) {
+  if (!bucket?.totalPage || !previous?.games?.length) return;
+  const missing = Array.from({ length: bucket.totalPage }, (_, index) => index + 1).filter((pageNum) => !bucket.pages.has(pageNum));
+  if (!missing.length) return;
+  const have = new Set<string>();
+  for (const games of bucket.pages.values()) for (const game of games) have.add(game.gameId);
+  const extras = previous.games.flatMap((game) => {
+    if (have.has(game.gameId)) return [];
+    if (target.kind !== "all" && !game.foundInCategories.includes(target.slug)) return [];
+    return [{
+      gameId: game.gameId,
+      gameCode: game.gameCode,
+      name: game.name,
+      providerCode: game.providerCode,
+      status: game.status,
+      providerStatus: game.providerStatus,
+      maintenanceVisible: game.maintenanceVisible === true,
+    }];
+  });
+  if (!extras.length) return;
+  const pageSize = Math.max(1, bucket.pageSize || extras.length);
+  let offset = 0;
+  for (const pageNum of missing) {
+    if (offset >= extras.length) break;
+    const slice = extras.slice(offset, offset + pageSize);
+    offset += slice.length;
+    if (!slice.length) break;
+    bucket.pages.set(pageNum, slice);
+  }
+}
+
+async function fillMissingListPages(
+  page: import("playwright").Page,
+  origin: string,
+  bucket: Bucket | undefined,
+  _pending: Set<Promise<void>>,
+  _gapMs: number,
+) {
+  if (!bucket?.apiKey || !bucket.totalPage || bucket.totalPage <= 0) return;
+  const missing = Array.from({ length: bucket.totalPage }, (_, index) => index + 1).filter((pageNum) => !bucket.pages.has(pageNum));
+  for (const pageNum of missing.slice(0, 20)) {
+    const url = new URL(`/game/api/v1/frontPage/casino/${bucket.apiKey}`, origin).toString();
+    const data = bucket.apiKey.startsWith("provider/")
+      ? { pageNum, sort: 0 }
+      : { pageNum, sort: 0, selected_provider_code: "" };
+    const response = await page.request.post(url, {
+      data,
+      headers: { "content-type": "application/json" },
+      failOnStatusCode: false,
+    }).catch(() => null);
+    if (!response || !response.ok()) continue;
+    const body = await response.json().catch(() => null);
+    const parsed = readFrontPageList(body);
+    if (!parsed.ok) continue;
+    // 直拉缺页时以请求页码为准，避免响应缺 pageNum 时误写成第 1 页。
+    bucket.pages.set(pageNum, parsed.games);
+    if (parsed.totalRecord >= 0) bucket.totalRecord = parsed.totalRecord;
+    if (parsed.totalPage != null) bucket.totalPage = parsed.totalPage;
+    if (parsed.pageSize != null) bucket.pageSize = parsed.pageSize;
+  }
+}
+
+async function waitForLoadMoreProgress(
+  collected: () => number,
+  pending: Set<Promise<void>>,
+  before: number,
+  pagesComplete: (() => boolean) | undefined,
+  gapMs: number,
+  waitMs: number,
+) {
+  const deadline = Date.now() + Math.max(gapMs, waitMs);
+  while (Date.now() < deadline) {
+    await Promise.all([...pending]);
+    if (pagesComplete?.()) return true;
+    if (collected() > before) return true;
+    await new Promise((resolve) => setTimeout(resolve, gapMs));
+  }
+  await Promise.all([...pending]);
+  return collected() > before || Boolean(pagesComplete?.());
+}
+
+async function exhaustLoadMore(
+  page: import("playwright").Page,
+  limits: ReturnType<typeof gameCheckLimits>,
+  collected: () => number,
+  pending: Set<Promise<void>>,
+  budget: number,
+  started: number,
+  walkMs: number,
+  pagesComplete?: () => boolean,
+) {
   let stalls = 0;
   let clicks = 0;
   let previous = collected();
+  const settleMs = Math.max(limits.catalogScrollGapMs * 5, 2_000);
   while (clicks < budget && stalls < limits.stallLimit) {
     if (Date.now() - started > walkMs) return;
     await Promise.all([...pending]);
+    if (pagesComplete?.()) return;
     const progress = parseCatalogProgress(await page.locator("body").innerText({ timeout: 1000 }).catch(() => ""));
     if (progress.total === 0) return;
     if (progress.total != null && collected() >= progress.total && progress.shown != null && progress.shown >= progress.total) return;
     const button = page.getByRole("button", { name: /^(加载更多|查看更多)$/ }).first();
-    if (!(await button.count().catch(() => 0))) return;
+    if (!(await button.count().catch(() => 0))) {
+      await page.mouse.wheel(0, 2400).catch(() => undefined);
+      await page.waitForTimeout(limits.catalogScrollGapMs).catch(() => undefined);
+      if (!(await button.count().catch(() => 0))) return;
+    }
     const before = collected();
+    await button.scrollIntoViewIfNeeded().catch(() => undefined);
     await button.click({ timeout: 1000 }).catch(() => undefined);
     clicks += 1;
-    await page.waitForTimeout(limits.catalogScrollGapMs).catch(() => undefined);
-    await Promise.all([...pending]);
+    const grew = await waitForLoadMoreProgress(collected, pending, before, pagesComplete, limits.catalogScrollGapMs, settleMs);
     const after = collected();
-    if (after <= before && after <= previous) stalls += 1;
+    if (!grew && after <= previous) stalls += 1;
     else stalls = 0;
     previous = after;
+    if (pagesComplete?.()) return;
   }
 }
 

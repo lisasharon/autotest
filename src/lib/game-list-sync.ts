@@ -178,7 +178,7 @@ export function providerCodesFromAnchors(anchors: Array<{ href?: string; text?: 
     const target = categoryTargetFromPath(pathname);
     if (!target || target.kind !== "provider" || seen.has(target.providerCode)) continue;
     seen.add(target.providerCode);
-    rows.push({ providerCode: target.providerCode, providerName: String(anchor.text || "").replace(/\s+/g, " ").trim().slice(0, 40) });
+    rows.push({ providerCode: target.providerCode, providerName: String(anchor.text || "").replace(/\s+/g, " ").trim().slice(0, 120) });
   }
   return rows;
 }
@@ -269,7 +269,7 @@ export function readLobbyFrontPage(body: unknown): { menu: MenuItem[]; providers
     const gameCounts = Number(row.game_counts);
     return [{
       providerCode,
-      providerName: String(row.provider_name ?? "").replace(/\s+/g, " ").trim().slice(0, 40),
+      providerName: String(row.provider_name ?? "").replace(/\s+/g, " ").trim().slice(0, 120),
       providerStatus: String(row.provider_status ?? "").trim().slice(0, 20),
       gameCounts: Number.isFinite(gameCounts) ? gameCounts : null,
       recognition: "",
@@ -293,20 +293,19 @@ export function accumulatePages(pages: Array<{ pageNum: number; games: Array<Omi
 export function confirmAccumulatedList(input: { collected: number; totalRecord: number | null; shown: number | null; displayedTotal: number | null }) {
   if (input.totalRecord == null) return { confirmed: false, reason: "响应没有 totalRecord，未完成对账" };
   if (input.collected !== input.totalRecord) return { confirmed: false, reason: `已收集 ${input.collected} 个游戏，接口 totalRecord 为 ${input.totalRecord}，不一致` };
-  if (input.shown == null || input.displayedTotal == null) return { confirmed: false, reason: `已收集 ${input.collected} 个，与 totalRecord 一致，但页面没有「已显示 X/Y」` };
-  if (input.shown !== input.displayedTotal || input.displayedTotal !== input.totalRecord) {
-    return { confirmed: false, reason: `已收集 ${input.collected} 个，接口 totalRecord ${input.totalRecord}，页面已显示 ${input.shown}/${input.displayedTotal}，不一致` };
-  }
+  // 接口跨页累计已与 totalRecord 对齐即可。页面「已显示」在虚拟列表下常停在首页条数，不能用来否决完整目录。
   return { confirmed: true, reason: "" };
 }
 
 export const SMALL_CATEGORY_LIMIT = 300;
 
-export function loadMoreBudget(totalPage: number | null, safetyCap: number, fallbackPages?: number | null) {
+export function loadMoreBudget(totalPage: number | null, safetyCap: number, fallbackPages?: number | null, spareClicks = 0) {
   const cap = Math.max(0, Math.floor(safetyCap));
   const pages = totalPage != null && totalPage >= 0 ? totalPage : fallbackPages != null && fallbackPages >= 0 ? fallbackPages : null;
   if (pages == null || pages <= 1 || cap === 0) return 0;
-  return Math.min(cap, pages - 1);
+  const needed = Math.max(0, pages - 1);
+  const spare = Math.max(0, Math.floor(spareClicks));
+  return Math.min(cap, needed + spare);
 }
 
 export function decideCatalogDepth(input: {

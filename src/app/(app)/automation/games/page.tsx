@@ -174,7 +174,10 @@ export default function GameChecksPage() {
         setSession(data.session);
         setGrant(data.item);
         setPreview((current) => {
-          if (!data.preview) return current;
+          if (!data.preview) {
+            if (data.item?.id && current?.grantId && current.grantId !== data.item.id) return null;
+            return current;
+          }
           if (current) {
             if (current.shelves?.length || !data.preview.shelves?.length) return current;
             if (data.preview.snapshotId && current.snapshotId && data.preview.snapshotId !== current.snapshotId) return current;
@@ -251,6 +254,7 @@ export default function GameChecksPage() {
     setPending("preview");
     setError("");
     setSpotHint("");
+    setPreview((current) => (current ? { ...current, integrity: null, viewKind: "scanning" } : current));
     try {
       setPreview(await api<Preview>("/api/automation/games/preview", { method: "POST", body: JSON.stringify({ grantId: grant.id, startPath }) }));
     } catch (err) {
@@ -300,8 +304,6 @@ export default function GameChecksPage() {
     draftReason: ruleState.reason,
     pending: pending !== "",
     connection: pollFailed ? "reconnecting" : session?.connection,
-    catalogReady: preview?.integrity ? preview.integrity.complete : true,
-    catalogLabel: preview?.integrity?.label,
     snapshotCurrent: previewView.asCurrent,
   });
   useEffect(() => {
@@ -321,7 +323,7 @@ export default function GameChecksPage() {
     void loadSpotPage(grant.id, keyword, spotPage, setSpotBusy, setSpotError, setSpotRows, setSpotTotal, setSpotPage, setSpotResultQuery);
   }, [confirming, spotMode, grant?.id, spotQuery, spotPage]);
   useEffect(() => {
-    if (!confirming || spotMode !== "one-vendor" || !grant?.id) return;
+    if (!confirming || (spotMode !== "one-vendor" && spotMode !== "vendor") || !grant?.id) return;
     let ignore = false;
     void api<{ vendors?: DiscoveryVendor[] }>("/api/automation/games/discovery", {
       method: "POST",
@@ -387,6 +389,10 @@ export default function GameChecksPage() {
     if (spotMode === "selected" && !canStartSelectedSpot(selectedIds)) return;
     const providerCount = Math.max(1, Math.min(100, Number(spotProviderCount) || 10));
     if (spotMode === "one-vendor" && !spotProvider) return;
+    if (spotMode === "vendor" && preview?.integrity && preview.integrity.complete === false) {
+      setError(preview.integrity.label || "目录不完整，不能开始全量检查。指定厂商或指定游戏仍可抽查。");
+      return;
+    }
     if (runningTaskId) {
       showRunningCheck();
       return;
@@ -430,8 +436,8 @@ export default function GameChecksPage() {
 
   const auth = browserGrantLabel({ pollFailed, grantStatus: grant?.status, sessionGrant: session?.grant, loginWaitTimedOut: session?.loginWaitTimedOut });
   const connection = browserConnectionLabel({ pollFailed, connection: session?.connection });
-  const catalogStale = !pollFailed && auth.code === "AUTHORIZED" && (!preview || preview.integrity?.complete === false);
-  const previewLabel = pending === "preview" ? "正在读取…" : catalogStale ? "刷新目录" : "预览目录";
+  const catalogReady = !pollFailed && previewView.asCurrent && preview?.integrity?.complete !== false;
+  const previewLabel = pending === "preview" ? "正在读取目录" : catalogReady ? "已刷新目录" : "刷新目录";
   return (
     <PageFrame
       header={(
@@ -469,12 +475,13 @@ export default function GameChecksPage() {
                 <div><dt className="text-xs text-slate-500">规则版本</dt><dd>{ruleState.rule ? `v${ruleState.rule.version}` : "未确认"}</dd></div>
               </dl>
               <div className="flex flex-wrap items-center justify-end gap-2">
-                {grant?.status === "AUTHORIZED" ? <Button type="button" variant="secondary" disabled={pending === "preview"} onClick={() => void loadPreview()}>{previewLabel}</Button> : null}
+                {grant?.status === "AUTHORIZED" ? <Button type="button" variant="secondary" className="min-w-[8.5rem]" disabled={pending === "preview"} onClick={() => void loadPreview()}>{previewLabel}</Button> : null}
                 {environment ? <Button type="button" onClick={requestSpotCheck}>开始抽查进入</Button> : null}
               </div>
             </div>
             {runningTaskId && !pollFailed ? <p className="mt-3 text-sm text-slate-700">授权浏览器正在按厂商点击游戏卡片。进度和结果在 <Link href={`/automation/games/${runningTaskId}`} className="text-[#4f46e5] underline">抽查报告</Link>。</p> : null}
             {previewView.label ? <p className="mt-3 text-sm text-slate-700">{previewView.label}{previewView.kind !== "reconnecting" && previewView.kind !== "scanning" && preview?.finishedAt ? ` · ${new Date(preview.finishedAt).toLocaleString()}` : ""}{previewView.kind !== "reconnecting" && previewView.kind !== "scanning" && preview?.version ? ` · 版本 ${preview.version}` : ""}{previewView.kind !== "reconnecting" && previewView.kind !== "scanning" && preview?.snapshotSource ? ` · 来源 ${preview.snapshotSource}` : ""}</p> : null}
+            {pending !== "preview" && previewView.kind !== "scanning" && preview?.integrity && preview.integrity.complete === false ? <p className="mt-3 text-sm text-amber-800">{preview.integrity.label} 指定厂商或指定游戏仍可抽查。</p> : null}
             {spotHint ? <p className="mt-3 text-sm text-amber-800">{spotHint}</p> : null}
             {loginMessage ? <p className="mt-3 text-sm text-slate-700">{loginMessage}</p> : null}
             {session?.browserNote && session.browserNote !== loginMessage ? <p className="mt-3 text-sm text-amber-800">{session.browserNote}</p> : null}
@@ -570,7 +577,7 @@ export default function GameChecksPage() {
       {previewNotice ? (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-4">
           <section role="dialog" aria-modal="true" aria-labelledby="preview-required-title" className="w-full max-w-md rounded-xl border border-[#e6e9f2] bg-white p-5 shadow-xl">
-            <p id="preview-required-title" className="text-sm text-slate-700">需要先进行目录预览后才能开始抽查</p>
+            <p id="preview-required-title" className="text-sm text-slate-700">需要先刷新目录后才能开始抽查</p>
             <div className="mt-5 flex justify-end">
               <Button type="button" onClick={() => setPreviewNotice(false)}>确认</Button>
             </div>
@@ -803,9 +810,26 @@ function SpotCheckDialog(props: {
             </Select>
           </Field>
           {props.mode === "vendor" ? (
-            <Field label="每个厂商抽查数量">
-              <TextInput type="number" min={1} max={100} value={props.perVendor} onChange={(event) => props.onPerVendor(event.target.value)} />
-            </Field>
+            <div className="grid gap-3">
+              <p className="text-sm text-slate-700">厂商总数 {props.providers.length}</p>
+              {props.providers.length ? (
+                <div className="max-h-48 overflow-y-auto rounded-md border border-[#e6e9f2] bg-[#f8f9fc] p-3">
+                  <ul className="flex flex-wrap gap-2">
+                    {props.providers.map((vendor) => (
+                      <li key={vendor.code} className="max-w-full break-words rounded-md border border-[#d9d0c2] bg-white px-2 py-1 text-sm text-slate-800">
+                        {vendorOptionLabel(vendor)}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : (
+                <p className="text-sm text-slate-500">正在读取厂商列表…</p>
+              )}
+              <Field label="每个厂商抽查数量">
+                <TextInput type="number" min={1} max={100} value={props.perVendor} onChange={(event) => props.onPerVendor(event.target.value)} />
+              </Field>
+              <p className="text-sm text-slate-600">授权浏览器会按这份厂商列表逐个点开，每个厂商随机抽查上面填的数量。</p>
+            </div>
           ) : props.mode === "one-vendor" ? (
             <div className="grid gap-3 sm:grid-cols-2">
               <Field label="厂商">

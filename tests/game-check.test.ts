@@ -808,7 +808,8 @@ describe("游戏接入检查", () => {
     expect(gap.label).toContain("去重 4410");
     expect(gap.label).toContain("预期 totalRecord 4411");
     expect(gap.investigations[0]).toMatchObject({ providerCode: "CQ9", lobbyGameCounts: 223, totalRecord: 181, pageGameCounts: 181, note: "待调查" });
-    expect(collectStartBlockers({ environmentId: "env", runnable: true, grantStatus: "AUTHORIZED", hasPreview: true, discovered: 4410, candidates: 4400, demo: true, phase: "confirmed", pending: false, catalogReady: false, catalogLabel: gap.label }).map((item) => item.text).join(" ")).toContain("不能开始全量检查");
+    expect(collectStartBlockers({ environmentId: "env", runnable: true, grantStatus: "AUTHORIZED", hasPreview: true, discovered: 4410, candidates: 4400, demo: true, phase: "confirmed", pending: false, catalogReady: false, catalogLabel: gap.label })).toEqual([]);
+    expect(gap.label).toContain("不能开始全量检查");
     expect(collectStartBlockers({ environmentId: "env", runnable: true, grantStatus: "EXPIRED", hasPreview: true, discovered: 2, candidates: 2, demo: false, phase: "draft", pending: false }).map((item) => item.text).join(" ")).toContain("登录授权已失效");
     expect(reportHeadings({ status: "PASSED", discovered: 35, attempted: 0 }).check).toBe("未开始");
     expect(reportHeadings({ status: "PASSED", discovered: 35, attempted: 0 }).catalog).toBe("已完成");
@@ -882,6 +883,7 @@ describe("游戏接入检查", () => {
     expect(paged.games.map((item) => item.gameId)).toEqual(["1", "3", "4"]);
     expect(paged.pages).toBe(2);
     expect(confirmAccumulatedList({ collected: 3, totalRecord: 3, shown: 3, displayedTotal: 3 }).confirmed).toBe(true);
+    expect(confirmAccumulatedList({ collected: 4719, totalRecord: 4719, shown: 30, displayedTotal: 4719 }).confirmed).toBe(true);
     expect(confirmAccumulatedList({ collected: 1, totalRecord: 5, shown: 1, displayedTotal: 5 }).reason).toContain("totalRecord");
     const reconciled = reconcileCatalog({ allIds: ["1"], allTotal: 3, categories: [{ slug: "hot", ids: ["1"] }, { slug: "extra", ids: ["9"] }], providers: [{ providerCode: "ACME", totalRecord: 2, lobbyGameCounts: 2, pageGameCounts: 4 }] });
     expect(reconciled.categoriesNotSubset).toEqual([{ slug: "extra", count: 1 }]);
@@ -889,6 +891,8 @@ describe("游戏接入检查", () => {
     expect(reconciled.providerSumNote).toContain("相差");
     expect(reconciled.providerChecks[0]?.consistent).toBe(false);
     expect(loadMoreBudget(10, 2000)).toBe(9);
+    expect(loadMoreBudget(10, 2000, null, 3)).toBe(12);
+    expect(loadMoreBudget(158, 2000, null, 3)).toBe(160);
     expect(loadMoreBudget(1, 2000)).toBe(0);
     expect(loadMoreBudget(5000, 2000)).toBe(2000);
     expect(decideCatalogDepth({ kind: "all", totalRecord: 1000 })).toBe("full");

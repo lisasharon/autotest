@@ -146,8 +146,7 @@ export function collectStartBlockers(input: {
   else if (input.grantStatus === "REVOKED") blockers.push({ text: "授权已撤销，请到「授权浏览器」重新登录" });
   else if (input.grantStatus !== "AUTHORIZED") blockers.push({ text: "登录还没授权完成，请到「授权浏览器」确认" });
   else if (input.connection && input.connection !== "owned") blockers.push({ text: input.connection === "not-owner" ? "窗口仍开着，但当前执行进程连不上。请到「授权浏览器」点重新连接，不要重新登录。" : "连接状态未知，正在重连。先不要开始检查。" });
-  if (!input.hasPreview) blockers.push({ text: "请先预览目录" });
-  else if (input.catalogReady === false) blockers.push({ text: input.catalogLabel || "目录不完整，不能开始全量检查。请先补齐目录。" });
+  if (!input.hasPreview) blockers.push({ text: "请先刷新目录" });
   else if (input.needsHuman) blockers.push({ text: input.catalogNotice || "目录页需要人工处理" });
   else if ((input.discovered || 0) === 0) blockers.push({ text: "目录没有发现游戏入口" });
   else if ((input.candidates || 0) < 1) blockers.push({ text: "没有待验证候选。维护中和关闭的游戏不会打开" });
