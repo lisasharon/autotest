@@ -673,11 +673,22 @@ export type LaunchObservation = {
 
 const LAUNCH_ERROR = /游戏打开失败|无法打开|加载失败|打开失败|页面不存在|访问出错/;
 
+/** 游戏 iframe 或游戏页上的加载失败文案。再试一次、返回大厅单独出现不算。 */
+export const GAME_LOAD_FAILURE_SOURCE = "加载游戏时出错|请稍后再试或(?:试)?玩其他游戏";
+
+export function gameLoadFailureExcerpt(text: string) {
+  const match = text.match(new RegExp(GAME_LOAD_FAILURE_SOURCE));
+  return match ? match[0].slice(0, 80) : "";
+}
+
 export function assessLaunchSignals(input: LaunchObservation) {
   if (input.offOrigin) return { verdict: "failed" as const, basis: "页面离开了已授权域名，本游戏已停止" };
-  const explicit = LAUNCH_ERROR.test(`${input.text} ${input.title}`);
+  const visible = `${input.text} ${input.title}`;
+  const loadFailure = gameLoadFailureExcerpt(visible);
+  const explicit = Boolean(loadFailure) || LAUNCH_ERROR.test(visible);
   const bodyReady = input.visibleSurface && input.meaningfulPaint && !input.flatPlaceholder && !input.brokenMedia && !explicit;
   if (bodyReady) return { verdict: "passed" as const, basis: "游戏主体已渲染：可见画面有实际内容，且不是空白、占位或损坏图标。地址、标题或外层容器不能单独算成功。" };
+  if (loadFailure) return { verdict: "failed" as const, basis: "游戏画面显示加载失败" };
   if (explicit) return { verdict: "failed" as const, basis: "页面出现打开失败或错误提示，且没有游戏主体已就绪的证据" };
   if (input.brokenMedia && (input.flatPlaceholder || !input.meaningfulPaint)) {
     return { verdict: "pending" as const, basis: "页面仍是空白或灰色占位，并看到损坏图片。期限前继续观察，不因单一颜色或选择器直接判失败。" };

@@ -35,7 +35,7 @@ const catalogLabel: Record<string, string> = {
 
 function resultTone(label: string) {
   if (label === "进入成功" || label === "画面已就绪" || label === "启动成功" || label === "入口已打开" || label === "游戏入口已打开") return "PASSED";
-  if (label === "进入失败" || label === "站点已离开" || label === "定位失败" || label === "没找到卡片" || label === "启动失败") return "FAILED";
+  if (label === "进入失败" || label === "加载失败" || label === "站点已离开" || label === "定位失败" || label === "没找到卡片" || label === "启动失败") return "FAILED";
   if (label === "加载超时" || label === "超时" || label === "启动超时") return "TIMEOUT";
   if (label === "已跳过") return "SKIPPED";
   if (label === "待确认" || label === "待人工确认" || label === "需要人工继续" || label === "未确认") return "NEEDS_HUMAN";
@@ -157,6 +157,7 @@ export function GameResultTable({ taskId }: { taskId: string }) {
           </div>
         </Field>
         <Button type="button" variant="secondary" disabled={busy} onClick={() => void load({ ...query, page: 1 })}>筛选</Button>
+        <Button type="button" variant="secondary" disabled={busy} onClick={() => { const next = { page: 1, pageSize: 20, q: "", status: "", result: "", vendor: "" }; setQuery(next); void load(next); }}>重置</Button>
       </form>
       <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
         <span>{busy ? "正在读取结果" : `当前筛选 ${total} 条，每页 20 条`}</span>

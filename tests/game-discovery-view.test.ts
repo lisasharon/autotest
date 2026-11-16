@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { assessLaunchSignals, gameLoadFailureExcerpt } from "@/lib/game-catalog";
 import { classifyDisplayedResult, gameIdList, parseDiscoveryCommand, presentCheckResults, presentDiscovery, reportNextAction } from "@/lib/game-discovery-view";
 
 const locateEvidence = "失败阶段：定位卡片。目录 /casino/category/provider/PP。直接定位失败。搜索结果加载超时。搜索结果 0 条。未点击。";
@@ -277,5 +278,26 @@ describe("展示层超时分类", () => {
     expect(ready?.text).not.toContain("期限内");
     const offline = reportNextAction({ check: "已停止", catalog: "已完成", errorMessage: message, unchecked: 25 });
     expect(offline).toMatchObject({ label: "去授权浏览器", href: "/automation/browser" });
+  });
+
+  it("游戏画面里的加载失败文案显示为加载失败，不能记成进入成功", () => {
+    const dialog = "加载游戏时出错。请稍后再试或试玩其他游戏。";
+    expect(gameLoadFailureExcerpt(dialog)).toBe("加载游戏时出错");
+    expect(gameLoadFailureExcerpt("请稍后再试或玩其他游戏")).toBe("请稍后再试或玩其他游戏");
+    expect(gameLoadFailureExcerpt("余额 88 旋转")).toBe("");
+    const judged = assessLaunchSignals({ text: dialog, title: "Fruit Snap DNT", offOrigin: false, visibleSurface: true, meaningfulPaint: true, brokenMedia: false, flatPlaceholder: false });
+    expect(judged).toMatchObject({ verdict: "failed", basis: "游戏画面显示加载失败" });
+    const shown = classifyDisplayedResult({ checkStatus: "FAILED", summary: "加载失败", durationMs: 1000, evidence: "游戏画面显示加载失败：加载游戏时出错" });
+    expect(shown).toMatchObject({ result: "FAILED", resultLabel: "加载失败" });
+    const parsed = parseDiscoveryCommand({ section: "results", page: 1, pageSize: 10, result: "NOT_PASSED" });
+    if ("error" in parsed) throw new Error(parsed.error);
+    const view = presentCheckResults([
+      { name: "Fruit Snap DNT", gameKey: "2349991", vendor: "RT", catalogStatus: "OPEN", checkStatus: "FAILED", summary: "加载失败", durationMs: 1000 },
+      { name: "成功", gameKey: "100", vendor: "SG", catalogStatus: "OPEN", checkStatus: "PASSED", summary: "进入成功，未执行投注", durationMs: 1000 },
+    ], parsed.command);
+    expect(view.items.map((item) => item.resultLabel)).toEqual(["加载失败"]);
+    expect(view.tally.failed).toBe(1);
+    expect(view.tally.passed).toBe(1);
+    expect(view.gameKeys).toEqual(["2349991"]);
   });
 });

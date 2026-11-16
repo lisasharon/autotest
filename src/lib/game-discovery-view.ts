@@ -286,6 +286,7 @@ export function classifyDisplayedResult(input: { checkStatus?: string; skipReaso
   if (status === "CHECKING" || status === "RUNNING") return { result: "CHECKING" as const, resultLabel: "检查中", executed: true };
   if (/等待继续确认|需要人工继续/.test(reason)) return { result: "NEEDS_HUMAN" as const, resultLabel: "需要人工继续", executed: true };
   if (/加载超时/.test(reason)) return { result: "TIMEOUT" as const, resultLabel: "加载超时", executed: true };
+  if (/加载失败|加载游戏时出错/.test(reason)) return { result: "FAILED" as const, resultLabel: "加载失败", executed: true };
   if (/站点已离开游戏路由/.test(reason)) return { result: "LEFT" as const, resultLabel: "站点已离开", executed: true };
   if (/游戏入口已打开|入口已打开/.test(reason)) return { result: "PASSED" as const, resultLabel: "进入成功", executed: true };
   if (status === "NEEDS_HUMAN") return { result: "NEEDS_HUMAN" as const, resultLabel: "待人工确认", executed: true };
@@ -315,7 +316,7 @@ export function tallyCheckResults(rows: Array<{ resultLabel: string }>): CheckTa
     if (row.resultLabel === "进入成功" || row.resultLabel === "画面已就绪" || row.resultLabel === "启动成功" || row.resultLabel === "入口已打开" || row.resultLabel === "游戏入口已打开") { tally.passed += 1; tally.checked += 1; }
     else if (row.resultLabel === "加载超时" || row.resultLabel === "超时" || row.resultLabel === "启动超时") { tally.timeout += 1; tally.checked += 1; }
     else if (row.resultLabel === "站点已离开") { tally.left += 1; tally.checked += 1; }
-    else if (row.resultLabel === "进入失败" || row.resultLabel === "定位失败" || row.resultLabel === "没找到卡片" || row.resultLabel === "启动失败") { tally.failed += 1; tally.checked += 1; }
+    else if (row.resultLabel === "进入失败" || row.resultLabel === "加载失败" || row.resultLabel === "定位失败" || row.resultLabel === "没找到卡片" || row.resultLabel === "启动失败") { tally.failed += 1; tally.checked += 1; }
     else if (row.resultLabel === "待确认" || row.resultLabel === "待人工确认" || row.resultLabel === "需要人工继续" || row.resultLabel === "未确认") { tally.needsHuman += 1; tally.checked += 1; }
     else if (row.resultLabel === "检查中") { tally.checking += 1; tally.checked += 1; }
     else if (row.resultLabel === "已跳过") tally.skipped += 1;

@@ -1,7 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { artifactDir } from "@/lib/config";
-import { assessLaunchSignals, beginIframeDocument, buildLaunchMeta, canLaunchGame, capWait, cardFromCatalogGame, cardFromGameLink, catalogAdvance, catalogCoverage, catalogFailureReason, catalogPageKey, choosePatrolQueue, completeIframeDocument, decideHref, failIframeDocument, formatCatalogAmount, formatCheckEvidence, frameEndpoint, gameCheckLimits, GAME_CHECK_LIMITS, iframeFailureApplies, interpretRecordedCards, isAllowedGameHost, judgeEntry, observationFromUrl, orderSelectedQueue, parseCatalogProgress, pathIdConflict, pendingHostObservation, publicFrameUrl, publishIframeLoads, queryIdConflict, readLaunchRoute, sampleCardsPerVendor, SELECTED_RECHECK_LIMIT, selectedLaunchAllowance, selectCatalogLinks, skipReason, countCards, unclassifiedCards, validateSelectedSamplePlan, type CatalogStatus, type CheckEvidence, type GameCard, type IframeCycle, type LaunchMeta, type ObservedRequest, type PatrolSelection, type RawGameCard, type RequestPhase, type SurfaceCard } from "@/lib/game-catalog";
+import { assessLaunchSignals, beginIframeDocument, buildLaunchMeta, canLaunchGame, capWait, cardFromCatalogGame, cardFromGameLink, catalogAdvance, catalogCoverage, catalogFailureReason, catalogPageKey, choosePatrolQueue, completeIframeDocument, decideHref, failIframeDocument, formatCatalogAmount, formatCheckEvidence, frameEndpoint, GAME_LOAD_FAILURE_SOURCE, gameCheckLimits, GAME_CHECK_LIMITS, iframeFailureApplies, interpretRecordedCards, isAllowedGameHost, judgeEntry, observationFromUrl, orderSelectedQueue, parseCatalogProgress, pathIdConflict, pendingHostObservation, publicFrameUrl, publishIframeLoads, queryIdConflict, readLaunchRoute, sampleCardsPerVendor, SELECTED_RECHECK_LIMIT, selectedLaunchAllowance, selectCatalogLinks, skipReason, countCards, unclassifiedCards, validateSelectedSamplePlan, type CatalogStatus, type CheckEvidence, type GameCard, type IframeCycle, type LaunchMeta, type ObservedRequest, type PatrolSelection, type RawGameCard, type RequestPhase, type SurfaceCard } from "@/lib/game-catalog";
 import { nextFrameEvents, observeGame, type FrameMarks } from "@/lib/observe-log";
 import { loadGameCatalog } from "@/lib/game-list-sync";
 import type { CatalogIdentity, SearchInputStatus } from "@/lib/lobby-card-locate";
@@ -1929,6 +1929,14 @@ async function clickAndJudge(
           surfacePage = input.page;
         }
         launchSurface = surfacePage;
+        const loadExcerpt = await findGameLoadFailure(surfacePage).catch(() => "") || (surfacePage === input.page ? "" : await findGameLoadFailure(input.page).catch(() => ""));
+        if (loadExcerpt) {
+          launchFacts.explicitFailure = "游戏画面显示加载失败";
+          terminalLogged = true;
+          const failedShot = await lookAtScreen(true, seen.visibleSurface);
+          const detail = evidenceDetail({ reason: `游戏画面显示加载失败：${loadExcerpt}。没有点击再试一次或返回大厅。`, network, consoleErrors, stage: "加载失败", note: failedShot.note });
+          return { ...baseItem(card), checkStatus: "FAILED" as const, durationMs: elapsed(), summary: "加载失败", screenshotPath: failedShot.path, entryPath: route.game || snapshot.path, pageTitle: snapshot.title, evidence: formatCheckEvidence(detail), evidenceDetail: detail, network };
+        }
         const awayFor = route.game && route.current && !isGameRoute(route.current) && !offOrigin && !seen.iframeVisible;
         if (awayFor) {
           if (!leftSince) leftSince = Date.now();
@@ -1985,7 +1993,7 @@ async function clickAndJudge(
           const surface = await describeSurface(input.page, input.origin, card.name, catalogPath);
           const stillOnGame = isGameRoute(snapshot.path) ? `判定时页面仍在游戏路由 ${snapshot.path}，尚未恢复目录。` : "";
           const detail = evidenceDetail({ reason: judged.basis, network, consoleErrors, stage: "启动错误", note: `${stillOnGame}${surface.note}${paint.note}` });
-          return { ...baseItem(card), checkStatus: "FAILED", durationMs: elapsed(), summary: "进入失败", screenshotPath: paint.path, entryPath: snapshot.path, pageTitle: snapshot.title, evidence: formatCheckEvidence(detail), evidenceDetail: detail, surface, network };
+          return { ...baseItem(card), checkStatus: "FAILED", durationMs: elapsed(), summary: /加载失败/.test(judged.basis) ? "加载失败" : "进入失败", screenshotPath: paint.path, entryPath: snapshot.path, pageTitle: snapshot.title, evidence: formatCheckEvidence(detail), evidenceDetail: detail, surface, network };
         }
         const pause = capWait(budget, elapsed(), 400);
         if (pause <= 0) break;
@@ -1998,6 +2006,12 @@ async function clickAndJudge(
       const seen = await readLaunchSurface(input.page);
       if (seen.iframeVisible) sawIframe = true;
       const paint = await lookAtScreen(true, true, true);
+      const closingFailure = await findGameLoadFailure(surfacePage).catch(() => "") || (surfacePage === input.page ? "" : await findGameLoadFailure(input.page).catch(() => ""));
+      if (closingFailure) {
+        launchFacts.explicitFailure = "游戏画面显示加载失败";
+        const detail = evidenceDetail({ reason: `游戏画面显示加载失败：${closingFailure}。没有点击再试一次或返回大厅。`, network, consoleErrors, stage: "加载失败", note: paint.note });
+        return { ...baseItem(card), checkStatus: "FAILED" as const, durationMs: Math.min(budget, elapsed()), summary: "加载失败", screenshotPath: paint.path, entryPath: route.game || snapshot.path, pageTitle: snapshot.title, evidence: formatCheckEvidence(detail), evidenceDetail: detail, network };
+      }
       const overlay = await findContinueOverlay(surfacePage).catch(() => "absent" as const);
       if (overlay === "visible") {
         launchFacts.continueVisible = true;
@@ -2033,6 +2047,15 @@ async function clickAndJudge(
           const where = isGameRoute(route.current) ? `判定时游戏路由仍打开：${route.current}。尚未恢复目录。` : "";
           const paint = await within(2_000, lookAtScreen(true, true, true), { meaningful: false, flat: true, path: "", note: "截图没有在期限内返回。" });
           if (settled) return;
+          const timedFailure = await within(1_500, findGameLoadFailure(surfacePage).then((value) => value, () => ""), "");
+          if (settled) return;
+          if (timedFailure) {
+            launchFacts.explicitFailure = "游戏画面显示加载失败";
+            const detail = evidenceDetail({ reason: `游戏画面显示加载失败：${timedFailure}。没有点击再试一次或返回大厅。`, network, consoleErrors, stage: "加载失败" });
+            budgetEnded = true;
+            finish({ ...baseItem(card), checkStatus: "FAILED", durationMs: budget, summary: "加载失败", screenshotPath: paint.path, entryPath: route.game || route.current, evidence: formatCheckEvidence(detail), evidenceDetail: detail, network });
+            return;
+          }
           const overlay = await within(800, findContinueOverlay(surfacePage).then((value) => value, () => "absent" as const), "absent" as const);
           if (settled) return;
           if (overlay === "visible") {
@@ -2194,6 +2217,26 @@ async function collectLaunchFrames(
     return { frameId: item.frameId, host: endpoint.host, path: endpoint.path, width: item.width, height: item.height, visible: item.visible, crossOrigin };
   });
   return assignFrameLoad(snapshots, [...notes.entries()].map(([frameId, note]) => ({ frameId, load: note.load, generation: note.generation })));
+}
+
+async function findGameLoadFailure(page: import("playwright").Page) {
+  if (page.isClosed()) return "";
+  const read = (frame: import("playwright").Frame) => within(600, frame.evaluate((source) => {
+    const text = (document.body?.innerText || "").replace(/\s+/g, " ");
+    const match = text.match(new RegExp(source));
+    return match ? match[0].slice(0, 80) : "";
+  }, GAME_LOAD_FAILURE_SOURCE).catch(() => ""), "");
+  const own = await read(page.mainFrame());
+  if (own) return own;
+  let seen = 0;
+  for (const frame of page.frames()) {
+    if (frame === page.mainFrame()) continue;
+    if (seen >= 6) break;
+    seen += 1;
+    const found = await read(frame);
+    if (found) return found;
+  }
+  return "";
 }
 
 async function readLaunchSurface(page: import("playwright").Page) {

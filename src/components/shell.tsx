@@ -127,7 +127,7 @@ function Nav({ user, collapsed = false, horizontal = false }: { user: ShellUser;
                       active ? (horizontal ? "bg-[#ecebff] font-medium text-[#4338ca]" : "bg-[#4f46e5] font-medium text-white") : horizontal ? "text-slate-600" : "text-indigo-50/80 hover:bg-white/10"
                     }`}
                   >
-                    <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded bg-white/10 text-[11px]">{item.mark}</span>
+                    {collapsed && !horizontal ? <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded bg-white/10 text-[11px]">{item.mark}</span> : null}
                     {collapsed && !horizontal ? null : <span className="truncate">{item.label}</span>}
                     {item.soon && !collapsed && !horizontal ? <span className="ml-auto text-[10px] text-amber-200">建设中</span> : null}
                   </Link>
