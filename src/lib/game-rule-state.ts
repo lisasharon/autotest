@@ -141,11 +141,11 @@ export function collectStartBlockers(input: {
   const blockers: Array<{ text: string; target?: "rule" }> = [];
   if (!input.environmentId) blockers.push({ text: "请先选择环境" });
   else if (!input.runnable) blockers.push({ text: input.runnableReason || "当前环境不能执行" });
-  if (!input.grantStatus) blockers.push({ text: "请先人工登录并授权" });
-  else if (input.grantStatus === "EXPIRED") blockers.push({ text: "登录授权已失效。浏览器若仍打开，点「重新连接」沿用当前窗口并重新计算授权时间，不必重新登录。" });
-  else if (input.grantStatus === "REVOKED") blockers.push({ text: "授权已撤销，请重新登录" });
-  else if (input.grantStatus !== "AUTHORIZED") blockers.push({ text: "登录还没授权完成" });
-  else if (input.connection && input.connection !== "owned") blockers.push({ text: input.connection === "not-owner" ? "窗口仍开着，但当前执行进程连不上。请点重新连接，不要重新登录。" : "连接状态未知，正在重连。先不要开始检查。" });
+  if (!input.grantStatus) blockers.push({ text: "请先到「授权浏览器」登录并授权" });
+  else if (input.grantStatus === "EXPIRED") blockers.push({ text: "登录授权已失效。浏览器若仍打开，到「授权浏览器」点「重新连接」，沿用当前窗口并重新计算授权时间，不必重新登录。" });
+  else if (input.grantStatus === "REVOKED") blockers.push({ text: "授权已撤销，请到「授权浏览器」重新登录" });
+  else if (input.grantStatus !== "AUTHORIZED") blockers.push({ text: "登录还没授权完成，请到「授权浏览器」确认" });
+  else if (input.connection && input.connection !== "owned") blockers.push({ text: input.connection === "not-owner" ? "窗口仍开着，但当前执行进程连不上。请到「授权浏览器」点重新连接，不要重新登录。" : "连接状态未知，正在重连。先不要开始检查。" });
   if (!input.hasPreview) blockers.push({ text: "请先预览目录" });
   else if (input.catalogReady === false) blockers.push({ text: input.catalogLabel || "目录不完整，不能开始全量检查。请先补齐目录。" });
   else if (input.needsHuman) blockers.push({ text: input.catalogNotice || "目录页需要人工处理" });

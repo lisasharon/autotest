@@ -1,7 +1,7 @@
 import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient, type User } from "@/generated/prisma/client";
 
-const PRISMA_REVISION = "20261105001000";
+const PRISMA_REVISION = "20261115120000";
 const globalForPrisma = globalThis as unknown as { prisma?: PrismaClient; prismaRevision?: string };
 
 function databaseUrl() {

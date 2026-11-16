@@ -1,11 +1,12 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Alert, Badge, Button, Field, Pagination, Select, TextInput } from "@/components/ui";
 import type { GameListQuery, RequestListQuery } from "@/lib/game-page-state";
 import { api } from "@/lib/client";
 import { copyText } from "@/lib/copy-text";
 import { catalogStatusLabel, formatTime } from "@/lib/labels";
+import type { DiscoveryVendor } from "@/lib/game-discovery-view";
 
 type Summary = {
   discovered: number;
@@ -22,6 +23,7 @@ type GameItem = {
   name: string;
   gameKey: string;
   vendor: string;
+  vendorName?: string;
   catalogStatus: keyof typeof catalogStatusLabel;
   statusBasis: string;
   foundVia: string;
@@ -55,7 +57,7 @@ type RequestItem = {
   writeNote: string;
 };
 type Page<T> = { total: number; items: T[] };
-export type DiscoveryInitial = { summary: Summary; games: Page<GameItem>; requests: Page<RequestItem>; unclassified?: Page<GameItem> } | null;
+export type DiscoveryInitial = { summary: Summary; games: Page<GameItem>; requests: Page<RequestItem>; unclassified?: Page<GameItem>; vendors?: DiscoveryVendor[] } | null;
 type Meta = { catalogSource?: string; ruleLabel?: string; ruleConfirmed?: boolean; scannedAt?: string; startPath?: string; notice?: string; environmentName?: string };
 
 const statusOptions = [
@@ -80,7 +82,27 @@ const originOptions = [
   { value: "APPROVED", label: "管理员已批准只读" },
 ];
 
-const defaultGameQuery: GameListQuery = { page: 1, pageSize: 10, q: "", status: "" };
+const defaultGameQuery: GameListQuery = { page: 1, pageSize: 10, q: "", status: "", vendor: "" };
+
+export function vendorOptionLabel(vendor: DiscoveryVendor) {
+  const name = vendor.name.trim();
+  if (!name || name === vendor.code) return vendor.code;
+  return name;
+}
+
+export function ObservedRequests({ count, children }: { count: number; children?: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="rounded-md border border-[#e6e9f2] bg-white p-3 text-sm">
+      <div className="flex flex-wrap items-center gap-3">
+        <span className="font-medium text-slate-900">观察到的请求</span>
+        <span className="text-slate-700">{count}</span>
+        {children ? <Button type="button" variant="secondary" onClick={() => setOpen((value) => !value)}>{open ? "收起" : "点击查看"}</Button> : null}
+      </div>
+      {open && children ? <div className="mt-2 space-y-1 text-xs text-slate-600">{children}</div> : null}
+    </div>
+  );
+}
 const defaultRequestQuery: RequestListQuery = { page: 1, pageSize: 10, purpose: "", includeStatic: false, includeSensitive: false, includeMarketing: false, method: "", statusCode: "", host: "", path: "", originClass: "" };
 
 export function GameDiscoveryPanel({
@@ -93,6 +115,7 @@ export function GameDiscoveryPanel({
   meta,
   compact = false,
   quiet = false,
+  detail,
 }: {
   grantId?: string;
   taskId?: string;
@@ -106,6 +129,7 @@ export function GameDiscoveryPanel({
   onCorrect?: (gameKey: string, name: string) => void;
   compact?: boolean;
   quiet?: boolean;
+  detail?: ReactNode;
 }) {
   const [summary, setSummary] = useState<Summary | null>(initial?.summary || null);
   const [games, setGames] = useState<Page<GameItem>>(initial?.games || { total: 0, items: [] });
@@ -115,11 +139,11 @@ export function GameDiscoveryPanel({
   const [requestQuery, setRequestQuery] = useState<RequestListQuery>(initialRequestQuery || defaultRequestQuery);
   const onQueryChangeRef = useRef(onQueryChange);
   onQueryChangeRef.current = onQueryChange;
-  const [selectedGames, setSelectedGames] = useState<string[]>([]);
   const [selectedRequests, setSelectedRequests] = useState<string[]>([]);
   const [copyMessage, setCopyMessage] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState("");
+  const [vendors, setVendors] = useState<DiscoveryVendor[]>(initial?.vendors || []);
 
   useEffect(() => {
     if (!initial) return;
@@ -127,7 +151,7 @@ export function GameDiscoveryPanel({
     setGames(initial.games);
     setRequests(initial.requests);
     setUnclassified(initial.unclassified || { total: 0, items: [] });
-    setSelectedGames([]);
+    if (initial.vendors) setVendors(initial.vendors);
     setSelectedRequests([]);
   }, [initial]);
 
@@ -137,7 +161,7 @@ export function GameDiscoveryPanel({
 
   useEffect(() => {
     if (!initial) return;
-    const gamesDirty = Boolean(gameQuery.q || gameQuery.status || gameQuery.page !== 1 || gameQuery.pageSize !== 10);
+    const gamesDirty = Boolean(gameQuery.q || gameQuery.status || gameQuery.vendor || gameQuery.page !== 1 || gameQuery.pageSize !== 10);
     const requestsDirty = Boolean(requestQuery.purpose || requestQuery.method || requestQuery.statusCode || requestQuery.host || requestQuery.path || requestQuery.originClass || requestQuery.includeStatic || requestQuery.includeSensitive || requestQuery.includeMarketing || requestQuery.page !== 1);
     if (gamesDirty) void reload("games", gameQuery);
     if (requestsDirty) void reload("requests", requestQuery);
@@ -153,12 +177,15 @@ export function GameDiscoveryPanel({
     setBusy(section);
     setError("");
     try {
-      const data = await api<{ summary: Summary; total: number; items: GameItem[] | RequestItem[] }>("/api/automation/games/discovery", {
+      const data = await api<{ summary: Summary; total: number; items: GameItem[] | RequestItem[]; vendors?: DiscoveryVendor[] }>("/api/automation/games/discovery", {
         method: "POST",
         body: JSON.stringify({ grantId, taskId, section, ...query }),
       });
       setSummary(data.summary);
-      if (section === "games") setGames({ total: data.total, items: data.items as GameItem[] });
+      if (section === "games") {
+        setGames({ total: data.total, items: data.items as GameItem[] });
+        if (data.vendors) setVendors(data.vendors);
+      }
       else setRequests({ total: data.total, items: data.items as RequestItem[] });
     } catch (err) {
       setError(err instanceof Error ? err.message : "清单没有加载");
@@ -168,7 +195,7 @@ export function GameDiscoveryPanel({
   }
 
   async function copy(section: "games" | "requests", scope: "selected" | "filtered" | "all", format: "tsv" | "json") {
-    const keys = section === "games" ? selectedGames : selectedRequests;
+    const keys = section === "requests" ? selectedRequests : [];
     if (scope === "selected" && keys.length === 0) return;
     setBusy("copy");
     setCopyMessage("");
@@ -191,35 +218,35 @@ export function GameDiscoveryPanel({
     setList(list.includes(id) ? list.filter((item) => item !== id) : [...list, id]);
   }
 
-  const ruleText = meta?.ruleConfirmed ? `${meta.ruleLabel || "已确认判据"}，已经人工确认` : `${meta?.ruleLabel || "未经验证"}，未经验证，不能据此判定通过或目录完整`;
   const showUnclassified = unclassified.total > 0 || unclassified.items.length > 0;
   const showRequests = requests.total > 0 || (summary?.staticRequests || 0) > 0 || (summary?.observedRequests || 0) > 0;
   return (
     <div className="space-y-3">
-      {quiet ? null : <div className="grid gap-2 text-sm sm:grid-cols-4 lg:grid-cols-8">
+      {quiet ? null : <div className="grid gap-2 text-sm sm:grid-cols-4 lg:grid-cols-7">
         <Stat label="发现游戏" value={summary?.discovered ?? 0} />
         <Stat label="已开启" value={summary?.open ?? 0} />
         <Stat label="维护中" value={summary?.maintenance ?? 0} />
         <Stat label="关闭" value={summary?.closed ?? 0} />
         <Stat label="页面未标注" value={summary?.unknown ?? 0} />
-        <Stat label="观察到的请求" value={summary?.observedRequests ?? 0} />
         <Stat label="静态资源" value={summary?.staticRequests ?? 0} />
         <Stat label="待确认域名" value={summary?.pendingHosts ?? 0} />
       </div>}
-      {quiet ? null : <div className="space-y-1 text-xs text-slate-600">
-        <p>游戏目录来源：{meta?.catalogSource || "页面渲染"}。请求是浏览器被动观察，不代表接口已批准，也不代表语义已验证。GET/HEAD 不会自动标成只读接口。</p>
-        <p>扫描时间 {formatTime(meta?.scannedAt)} · 环境 {meta?.environmentName || "当前授权环境"} · 页面 {meta?.startPath || "—"}。发现游戏、已开启、维护中、关闭、页面未标注是这次目录扫描的全部结果，不随翻页改变。最多检查数量是任务硬上限，不是已发现或已通过的数量。</p>
-        <p>目录状态只表示页面上看到的文字。没有维护或关闭标记、也还没有点击的游戏，检查结果是未检查。</p>
-      </div>}
+      {quiet ? null : <ObservedRequests count={summary?.observedRequests ?? 0}>{detail}</ObservedRequests>}
       {error ? <Alert>{error}</Alert> : null}
       {copyMessage ? <Alert tone={copyMessage.startsWith("已复制") ? "info" : "error"}>{copyMessage}</Alert> : null}
       {quiet ? null : <section className="rounded-lg border border-[#e6e9f2] bg-white p-3">
         <div className="flex flex-wrap items-end gap-2">
-          <Field label="名称 / ID / 厂商">
+          <Field label="厂商">
+            <Select fitOptions menuHeightRatio={0.5} value={gameQuery.vendor} onChange={(event) => { const vendor = event.target.value; const next = { ...gameQuery, vendor, page: 1 }; setGameQuery(next); void reload("games", next); }}>
+              <option value="">全部厂商</option>
+              {vendors.map((vendor) => <option key={vendor.code} value={vendor.code}>{vendorOptionLabel(vendor)}</option>)}
+            </Select>
+          </Field>
+          <Field label="名称 / ID">
             <TextInput value={gameQuery.q} onChange={(event) => setGameQuery({ ...gameQuery, q: event.target.value })} onKeyDown={(event) => { if (event.key === "Enter") void reload("games", { ...gameQuery, page: 1 }); }} />
           </Field>
           <Field label="目录状态">
-            <Select value={gameQuery.status} onChange={(event) => { const status = event.target.value; const next = { ...gameQuery, status, page: 1 }; setGameQuery(next); void reload("games", next); }}>
+            <Select fitOptions value={gameQuery.status} onChange={(event) => { const status = event.target.value; const next = { ...gameQuery, status, page: 1 }; setGameQuery(next); void reload("games", next); }}>
               {statusOptions.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
             </Select>
           </Field>
@@ -231,19 +258,13 @@ export function GameDiscoveryPanel({
             </Select>
           </Field>
           <Button type="button" variant="secondary" disabled={busy !== ""} onClick={() => void reload("games", { ...gameQuery, page: 1 })}>筛选</Button>
-        </div>
-        <p className="mt-2 text-xs text-slate-500">当前筛选 {games.total} 个。上面的统计是整份目录。勾选后可以复制。维护中和已关闭的游戏在检查后记为已跳过，检查前显示未检查。</p>
-        <div className="mt-2 flex flex-wrap gap-2">
-          <Button type="button" variant="secondary" disabled={selectedGames.length === 0 || busy !== ""} onClick={() => void copy("games", "selected", "tsv")}>复制选中行</Button>
-          <Button type="button" variant="secondary" disabled={games.total === 0 || busy !== ""} onClick={() => void copy("games", "filtered", "tsv")}>复制当前筛选结果</Button>
-          <Button type="button" variant="secondary" disabled={busy !== ""} onClick={() => void copy("games", "all", "tsv")}>复制全部游戏</Button>
+          <Button type="button" variant="secondary" disabled={busy !== ""} onClick={() => { const next = { page: 1, pageSize: 10, q: "", status: "", vendor: "" }; setGameQuery(next); void reload("games", next); }}>重置</Button>
         </div>
         <div className="mt-3 overflow-x-auto">
           <table className="w-full min-w-[760px] text-left text-sm [&_td]:align-middle [&_th]:align-middle">
             <thead className="text-xs text-slate-400">
               <tr>
-                <th className="py-2">选择</th>
-                <th>游戏名称</th>
+                <th className="py-2">游戏名称</th>
                 <th>游戏 ID</th>
                 <th>厂商</th>
                 <th>目录状态</th>
@@ -252,12 +273,11 @@ export function GameDiscoveryPanel({
               </tr>
             </thead>
             <tbody>
-              {games.items.length === 0 ? <tr><td className="py-3 text-slate-500" colSpan={7}>{(summary?.discovered ?? 0) === 0 ? (meta?.notice || "目录发现失败，未发现游戏入口。") : "这个筛选条件下没有游戏。"}</td></tr> : games.items.map((game) => (
+              {games.items.length === 0 ? <tr><td className="py-3 text-slate-500" colSpan={6}>{(summary?.discovered ?? 0) === 0 ? (meta?.notice || "目录发现失败，未发现游戏入口。") : "这个筛选条件下没有游戏。"}</td></tr> : games.items.map((game) => (
                 <tr key={game.id} className="border-t border-[#f1f3f8]">
-                  <td className="py-2"><input type="checkbox" aria-label={`选择 ${game.name}`} checked={selectedGames.includes(game.id)} onChange={() => toggle(selectedGames, game.id, setSelectedGames)} /></td>
-                  <td>{game.name}</td>
+                  <td className="py-2">{game.name}</td>
                   <td className="font-mono text-xs">{game.gameKey || "无标识"}</td>
-                  <td>{game.vendor || "厂商未知"}</td>
+                  <td>{vendorOptionLabel({ code: game.vendor, name: game.vendorName || game.vendor })}</td>
                   <td><Badge value={game.catalogStatus}>{catalogStatusLabel[game.catalogStatus]}</Badge></td>
                   <td><Badge value={checkBadge(game.checkResult)}>{game.checkResult || "未检查"}</Badge></td>
                   <td className="text-xs text-slate-500">{game.checkedAt ? formatTime(game.checkedAt) : "—"}</td>
@@ -367,21 +387,16 @@ export function GameDiscoveryPanel({
       </details> : null}
       </>
       )}
-      <details className="rounded-lg border border-[#e6e9f2] bg-white p-3 text-xs text-slate-500">
-        <summary className="cursor-pointer text-sm text-slate-600">规则状态</summary>
-        <p className="mt-2">当前目录解析规则版本：{ruleText}。未确认的规则只说明状态，不能当作进入成功。默认的卡片标记和就绪标记都未经验证，不会用来判定通过。</p>
-      </details>
     </div>
   );
 
 }
 
 function checkBadge(label?: string) {
-  if (label === "画面已就绪" || label === "进入成功") return "PASSED";
-  if (label === "入口已打开") return "AUTHORIZED";
-  if (label === "进入失败") return "FAILED";
-  if (label === "加载超时" || label === "超时") return "TIMEOUT";
-  if (label === "待确认" || label === "待人工确认") return "NEEDS_HUMAN";
+  if (label === "画面已就绪" || label === "进入成功" || label === "启动成功" || label === "入口已打开" || label === "游戏入口已打开") return "PASSED";
+  if (label === "进入失败" || label === "加载失败" || label === "定位失败" || label === "没找到卡片" || label === "启动失败") return "FAILED";
+  if (label === "加载超时" || label === "超时" || label === "启动超时" || label === "加载中") return "TIMEOUT";
+  if (label === "待确认" || label === "待人工确认" || label === "未确认") return "NEEDS_HUMAN";
   if (label?.startsWith("已跳过")) return "SKIPPED";
   if (label === "检查中") return "CHECKING";
   return "UNCHECKED";

@@ -20,26 +20,31 @@ const groups: Group[] = [
   { title: "", items: [{ href: "/", label: "首页", mark: "首" }] },
   { title: "", items: [{ href: "/projects", label: "测试项目", mark: "项" }] },
   {
+    title: "测试执行",
+    items: [
+      { href: "/automation/browser", label: "授权浏览器", mark: "授" },
+      { href: "/automation/games", label: "游戏接入检查", mark: "游" },
+      { href: "/automation/game-bets", label: "游戏投注测试", mark: "注" },
+      { href: "/automation/sports", label: "体育投注测试", mark: "体" },
+      { href: "/performance/tasks", label: "性能测试", mark: "压" },
+    ],
+  },
+  {
     title: "测试设计",
     items: [
       { href: "/design/cases", label: "用例库", mark: "库" },
       { href: "/design/generate", label: "原型/UI 用例生成", mark: "生" },
       { href: "/agent", label: "测试 Agent", mark: "智" },
-      { href: "/rules", label: "覆盖规则", mark: "规" },
     ],
   },
   {
-    title: "测试执行",
+    title: "",
     items: [
       { href: "/execution/manual", label: "手工测试", mark: "手" },
       { href: "/automation/api", label: "接口自动化", mark: "接" },
       { href: "/automation/ui", label: "UI 自动化", mark: "UI" },
-      { href: "/automation/games", label: "游戏接入检查", mark: "游" },
-      { href: "/performance/tasks", label: "性能测试", mark: "压" },
     ],
   },
-  { title: "", items: [{ href: "/reports", label: "测试报告", mark: "报" }] },
-  { title: "", items: [{ href: "/reports/jira", label: "Jira 关联", mark: "J" }] },
   {
     title: "平台管理",
     items: [
@@ -122,7 +127,7 @@ function Nav({ user, collapsed = false, horizontal = false }: { user: ShellUser;
                       active ? (horizontal ? "bg-[#ecebff] font-medium text-[#4338ca]" : "bg-[#4f46e5] font-medium text-white") : horizontal ? "text-slate-600" : "text-indigo-50/80 hover:bg-white/10"
                     }`}
                   >
-                    <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded bg-white/10 text-[11px]">{item.mark}</span>
+                    {collapsed && !horizontal ? <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded bg-white/10 text-[11px]">{item.mark}</span> : null}
                     {collapsed && !horizontal ? null : <span className="truncate">{item.label}</span>}
                     {item.soon && !collapsed && !horizontal ? <span className="ml-auto text-[10px] text-amber-200">建设中</span> : null}
                   </Link>

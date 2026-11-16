@@ -42,6 +42,7 @@ export function GameRulePanel({
   onConfirm,
   onGenerate,
   onDiscard,
+  onDelete,
   onEdit,
   onManual,
   onReteach,
@@ -61,6 +62,7 @@ export function GameRulePanel({
   onConfirm: (id: string) => void;
   onGenerate: (id: string) => void;
   onDiscard: (id: string) => void;
+  onDelete: (id: string) => void;
   onEdit: (id: string, patch: { vendor: string; gameType: string; locator: string; note: string; successText: string; failureText: string; humanText: string; startPath: string; targetText: string; timeoutMs: string }) => void;
   onManual: () => void;
   onReteach: () => void;
@@ -254,8 +256,9 @@ export function GameRulePanel({
               <li key={item.id} className={`rounded-md border px-3 py-2 text-xs ${item.id === selected?.id ? "border-[#0e6b4f] bg-emerald-50" : "border-[#e6e9f2]"}`}>
                 <p>{formatTime(item.finishedAt)} · {item.author} · {item.discardedAt ? "已放弃" : item.reliable ? "草稿待确认" : "未生成草稿"} · 操作 {item.clickCount} · 变化 {item.pageChangeCount} · 请求 {item.requestCount}</p>
                 <p className="mt-1 text-slate-600">{item.reason}</p>
-                <div className="mt-2">
+                <div className="mt-2 flex flex-wrap gap-2">
                   <Button type="button" variant="secondary" className="px-2 py-1 text-xs" onClick={() => onSelect(item.id)}>查看</Button>
+                  <Button type="button" variant="danger" className="px-2 py-1 text-xs" disabled={pending !== ""} onClick={() => onDelete(item.id)}>删除</Button>
                 </div>
               </li>
             ))}

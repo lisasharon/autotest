@@ -1,3 +1,8 @@
+import type { LaunchAttempt } from "@/lib/game-launch-state";
+import { providerShelfPath, selectedLobbyPath } from "@/lib/selected-lobby-path";
+
+export { categoryPageCountsAsCatalog, providerShelfPath, selectedLobbyPath } from "@/lib/selected-lobby-path";
+
 export const BUILTIN_PARSER = {
   version: 0,
   label: "未经验证",
@@ -30,6 +35,13 @@ export const GAME_CHECK_LIMITS = {
   maxRecorded: 2000,
   stabilityMs: 3_000,
 } as const;
+
+export function gameCheckStallLimitMs(launchTimeoutMs?: number) {
+  const limits = gameCheckLimits();
+  const raw = Number(launchTimeoutMs);
+  const budget = Number.isFinite(raw) && raw >= 5_000 ? Math.min(120_000, Math.floor(raw)) : limits.perGameMs;
+  return budget + limits.recoverMs + 20_000;
+}
 
 export function gameCheckLimits() {
   const number = (name: string, fallback: number) => {
@@ -85,23 +97,188 @@ export type SurfaceKind = "game" | "payment" | "nav" | "promo" | "unclassified";
 
 export type SurfaceCard = RawGameCard & { kind: SurfaceKind };
 
-export type GameCard = RawGameCard & { catalogStatus: CatalogStatus };
+export type GameCard = RawGameCard & { catalogStatus: CatalogStatus; gameCode?: string };
+
+export type PatrolSelection = "vendor" | "one-vendor" | "selected";
+
+export const SELECTED_RECHECK_LIMIT = 1;
+
+export function uniqueGameIds(value: unknown) {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  for (const item of value) {
+    const id = String(item ?? "").trim().slice(0, 80);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    ids.push(id);
+    if (ids.length >= GAME_CHECK_LIMITS.maxGames) break;
+  }
+  return ids;
+}
 
 export function parsePatrolOptions(input: unknown) {
-  const body = input && typeof input === "object" ? input as { launchTimeoutSec?: unknown; recheckFailed?: unknown; skipPassed?: unknown; perVendor?: unknown } : {};
+  const body = input && typeof input === "object" ? input as { launchTimeoutSec?: unknown; recheckFailed?: unknown; skipPassed?: unknown; perVendor?: unknown; mode?: unknown; gameIds?: unknown; provider?: unknown } : {};
   const seconds = Number(body.launchTimeoutSec);
   const launchTimeoutMs = Number.isFinite(seconds) && seconds > 0 ? Math.min(120, Math.max(5, Math.floor(seconds))) * 1000 : undefined;
+  const rawMode = body.mode;
+  const mode: PatrolSelection | "invalid" = rawMode === "selected" ? "selected" : rawMode === "one-vendor" ? "one-vendor" : rawMode === "vendor" || rawMode == null || rawMode === "" ? "vendor" : "invalid";
   const rawVendor = Number(body.perVendor);
-  const perVendor = Number.isFinite(rawVendor) && rawVendor > 0 ? Math.min(100, Math.max(1, Math.floor(rawVendor))) : undefined;
+  const perVendor = mode === "selected" || mode === "invalid" || !Number.isFinite(rawVendor) || rawVendor <= 0 ? undefined : Math.min(100, Math.max(1, Math.floor(rawVendor)));
+  const providerText = String(body.provider || "").trim();
+  const provider = mode === "one-vendor" && /^[\w.-]{1,40}$/.test(providerText) ? providerText : "";
   return {
     launchTimeoutMs,
     recheckFailed: body.recheckFailed === true,
     skipPassed: body.skipPassed !== false,
     perVendor,
+    provider,
+    mode,
+    gameIds: mode === "selected" ? uniqueGameIds(body.gameIds) : [],
   };
 }
 
-export function sampleCardsPerVendor<T extends { vendor: string }>(cards: T[], perVendor: number, random: () => number = Math.random) {
+export function patrolRecheckKeys(items: Array<{ gameKey?: string; name?: string; checkStatus?: string }>, options: { recheckFailed: boolean; skipPassed: boolean }) {
+  return items.flatMap((item) => {
+    const again = (options.recheckFailed && item.checkStatus === "FAILED") || (!options.skipPassed && item.checkStatus === "PASSED");
+    const key = item.gameKey || item.name || "";
+    return again && key ? [key] : [];
+  });
+}
+
+export function selectedGamePlan<T extends { gameId: string; gameCode?: string; name: string; providerCode: string; entryPath: string; foundInCategories?: string[]; status?: string; providerStatus?: string; maintenanceVisible?: boolean }>(games: T[], requestedIds: string[], startPath: string): { error: string; missing: string[] } | { plan: Array<ReturnType<typeof cardFromCatalogGame> & { catalogPath: string }> } {
+  const ids = uniqueGameIds(requestedIds);
+  if (ids.length === 0) return { error: "请至少选择一款游戏" as const, missing: [] as string[] };
+  const byId = new Map<string, T>();
+  for (const game of games) {
+    const id = String(game.gameId || "").trim();
+    if (id && !byId.has(id)) byId.set(id, game);
+  }
+  const missing = ids.filter((id) => !byId.has(id));
+  if (missing.length > 0) return { error: `这些游戏不在当前目录里：${missing.join("、")}` as const, missing };
+  const lobbyPath = selectedLobbyPath(startPath);
+  const plan = ids.map((id) => {
+    const game = byId.get(id)!;
+    const card = cardFromCatalogGame(game);
+    return { ...card, catalogPath: lobbyPath };
+  });
+  return { plan };
+}
+
+export function choosePatrolQueue<T>(input: {
+  mode: PatrolSelection | "invalid";
+  perVendor?: number;
+  storedPlan: T[];
+  allCards: T[];
+  buildRandom: () => T[];
+  error?: string;
+}): { queue: T[]; usedRandom: boolean; limited: boolean; error?: string } {
+  if (input.mode === "invalid") return { queue: [] as T[], usedRandom: false, limited: true, error: input.error || "抽查模式无法识别，已停止，没有改查整个目录或随机游戏" };
+  if (input.mode === "selected") {
+    if (input.storedPlan.length === 0) return { queue: [] as T[], usedRandom: false, limited: true, error: input.error || "指定游戏抽查没有可执行的计划，已停止，没有改查其他游戏" };
+    return { queue: input.storedPlan, usedRandom: false, limited: true };
+  }
+  if (input.mode === "one-vendor") {
+    if (input.storedPlan.length === 0) return { queue: [] as T[], usedRandom: false, limited: true, error: input.error || "指定厂商抽查没有可执行的计划，已停止，没有改查其他厂商" };
+    return { queue: input.storedPlan, usedRandom: false, limited: true };
+  }
+  if (input.perVendor) {
+    if (input.storedPlan.length > 0) return { queue: input.storedPlan, usedRandom: false, limited: true };
+    return { queue: input.buildRandom(), usedRandom: true, limited: true };
+  }
+  return { queue: input.allCards, usedRandom: false, limited: false };
+}
+
+export function resolveStoredPatrolMode(patrol: { mode?: unknown; perVendor?: unknown; gameIds?: unknown; provider?: unknown } | undefined, samplePlan: unknown) {
+  const mode = patrol?.mode;
+  if (mode === "selected") return { mode: "selected" as const };
+  if (mode === "one-vendor") return { mode: "one-vendor" as const };
+  if (mode === "vendor") return { mode: "vendor" as const };
+  if (mode !== undefined && mode !== null && mode !== "") return { mode: "invalid" as const, error: `抽查模式无法识别：${String(mode).slice(0, 40)}。已停止，没有改查整个目录或随机游戏` };
+  const gameIds = Array.isArray(patrol?.gameIds) ? patrol.gameIds.filter((item) => String(item ?? "").trim()) : [];
+  if (gameIds.length > 0) return { mode: "invalid" as const, error: "指定游戏抽查缺少模式标识，已停止，没有改查其他游戏" };
+  const hasPlan = Array.isArray(samplePlan) && samplePlan.length > 0;
+  const perVendor = Number(patrol?.perVendor);
+  const historicalVendor = Number.isFinite(perVendor) && perVendor > 0;
+  if (hasPlan && !historicalVendor) return { mode: "invalid" as const, error: "任务有抽查计划但没有模式标识，已停止，没有改查整个目录" };
+  return { mode: "vendor" as const };
+}
+
+export function formatPlanIssues(issues: Array<{ index: number; reason: string }>) {
+  return issues.map((issue) => `第 ${issue.index} 行：${issue.reason}`).join("；");
+}
+
+export function validateSelectedSamplePlan(value: unknown, catalogIds?: ReadonlySet<string>) {
+  if (!Array.isArray(value) || value.length === 0) {
+    return { ok: false as const, error: "指定游戏抽查缺少计划，已停止，没有改查其他游戏", issues: [{ index: 0, reason: "计划为空或不是列表" }] };
+  }
+  if (value.length > GAME_CHECK_LIMITS.maxRecorded) {
+    return { ok: false as const, error: `指定游戏抽查计划超过 ${GAME_CHECK_LIMITS.maxRecorded} 款，已停止，没有执行其中一部分`, issues: [{ index: 0, reason: "计划过长" }] };
+  }
+  const issues: Array<{ index: number; reason: string }> = [];
+  const seen = new Set<string>();
+  const plan: Array<{ gameKey: string }> = [];
+  value.forEach((item, index) => {
+    const line = index + 1;
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      issues.push({ index: line, reason: "不是游戏记录" });
+      return;
+    }
+    const raw = (item as { gameKey?: unknown }).gameKey;
+    if (typeof raw !== "string" && typeof raw !== "number") {
+      issues.push({ index: line, reason: "缺少 gameKey" });
+      return;
+    }
+    const gameKey = String(raw).trim();
+    if (!gameKey || gameKey.length > 80) {
+      issues.push({ index: line, reason: "gameKey 为空或超过 80 个字符" });
+      return;
+    }
+    if (seen.has(gameKey)) {
+      issues.push({ index: line, reason: `gameKey 重复：${gameKey}` });
+      return;
+    }
+    if (catalogIds && !catalogIds.has(gameKey)) {
+      issues.push({ index: line, reason: `gameKey ${gameKey} 不在当前目录里` });
+      return;
+    }
+    seen.add(gameKey);
+    plan.push({ gameKey });
+  });
+  if (issues.length > 0) return { ok: false as const, error: `指定游戏抽查计划无效，已停止，没有执行其余游戏。${formatPlanIssues(issues)}`, issues };
+  return { ok: true as const, plan };
+}
+
+export function orderSelectedQueue<T>(queue: T[], keyOf: (item: T) => string, alreadyAttempted: ReadonlySet<string>) {
+  const first: T[] = [];
+  const again: T[] = [];
+  for (const item of queue) {
+    if (alreadyAttempted.has(keyOf(item))) again.push(item);
+    else first.push(item);
+  }
+  return [...first, ...again];
+}
+
+export function selectedLaunchAllowance(input: { attempts: number; recheck: boolean; recheckLimit?: number }) {
+  const limit = input.recheckLimit ?? SELECTED_RECHECK_LIMIT;
+  if (input.attempts <= 0) return "first" as const;
+  if (!input.recheck) return "done" as const;
+  if (input.attempts >= 1 + limit) return "budget" as const;
+  return "recheck" as const;
+}
+
+function shuffleCards<T>(cards: T[], random: () => number) {
+  const copy = [...cards];
+  for (let index = copy.length - 1; index > 0; index -= 1) {
+    const swap = Math.floor(random() * (index + 1));
+    const current = copy[index];
+    copy[index] = copy[swap];
+    copy[swap] = current;
+  }
+  return copy;
+}
+
+export function sampleCardsPerVendor<T extends { vendor: string }>(cards: T[], perVendor: number, random: () => number = Math.random, seen?: (card: T) => boolean, checkedAt?: (card: T) => number) {
   const count = Math.max(1, Math.min(100, Math.floor(perVendor)));
   const groups = new Map<string, T[]>();
   for (const card of cards) {
@@ -112,16 +289,42 @@ export function sampleCardsPerVendor<T extends { vendor: string }>(cards: T[], p
   }
   const selected: T[] = [];
   for (const list of groups.values()) {
-    const copy = [...list];
-    for (let index = copy.length - 1; index > 0; index -= 1) {
-      const swap = Math.floor(random() * (index + 1));
-      const current = copy[index];
-      copy[index] = copy[swap];
-      copy[swap] = current;
-    }
-    selected.push(...copy.slice(0, Math.min(count, copy.length)));
+    const fresh = seen ? list.filter((card) => !seen(card)) : list;
+    const checked = seen ? list.filter((card) => seen(card)) : [];
+    const reused = checkedAt ? [...checked].sort((left, right) => checkedAt(left) - checkedAt(right)) : shuffleCards(checked, random);
+    const ordered = [...shuffleCards(fresh, random), ...reused];
+    selected.push(...ordered.slice(0, Math.min(count, ordered.length)));
   }
   return selected;
+}
+
+export function vendorCatalogCount<T extends { providerCode: string }>(games: T[], provider: string) {
+  const code = provider.trim();
+  if (!code) return 0;
+  return games.filter((game) => game.providerCode === code).length;
+}
+
+export function vendorSamplePlan<T extends { gameId: string; gameCode?: string; name: string; providerCode: string; entryPath: string; foundInCategories?: string[]; status?: string; providerStatus?: string; maintenanceVisible?: boolean }>(games: T[], startPath: string, perVendor: number, seenKeys: ReadonlySet<string> = new Set(), random: () => number = Math.random, checkedAt?: (gameKey: string) => number) {
+  const byId = new Map<string, GameCard>();
+  for (const game of games) {
+    const card = cardFromCatalogGame(game);
+    if (!card.gameKey || byId.has(card.gameKey) || !canLaunchGame(card.catalogStatus)) continue;
+    byId.set(card.gameKey, card);
+  }
+  return sampleCardsPerVendor([...byId.values()], perVendor, random, (card) => seenKeys.has(card.gameKey), checkedAt ? (card) => checkedAt(card.gameKey) : undefined).map((card) => {
+    const shelf = providerShelfPath(card.vendor, startPath);
+    return { ...card, catalogPath: shelf && shelf !== startPath ? shelf : startPath };
+  });
+}
+
+export function oneVendorSamplePlan<T extends { gameId: string; gameCode?: string; name: string; providerCode: string; entryPath: string; foundInCategories?: string[]; status?: string; providerStatus?: string; maintenanceVisible?: boolean }>(games: T[], startPath: string, provider: string, count: number, seenKeys: ReadonlySet<string> = new Set(), random: () => number = Math.random, checkedAt?: (gameKey: string) => number): { plan: ReturnType<typeof vendorSamplePlan<T>> } | { error: string } {
+  const code = provider.trim();
+  if (!/^[\w.-]{1,40}$/.test(code)) return { error: "请选择厂商" };
+  const matched = games.filter((game) => game.providerCode === code);
+  if (matched.length === 0) return { error: `当前目录里没有厂商 ${code}` };
+  const plan = vendorSamplePlan(matched, startPath, count, seenKeys, random, checkedAt);
+  if (plan.length === 0) return { error: `厂商 ${code} 没有可打开的游戏` };
+  return { plan };
 }
 
 export function clampGameCount(value: unknown) {
@@ -137,6 +340,22 @@ export function classifyCatalogStatus(raw: string): CatalogStatus {
   if (MAINTENANCE.has(text)) return "MAINTENANCE";
   if (CLOSED.has(text)) return "CLOSED";
   return "UNKNOWN";
+}
+
+export function cardFromCatalogGame(game: { gameId: string; gameCode?: string; name: string; providerCode: string; entryPath: string; foundInCategories?: string[]; status?: string; providerStatus?: string; maintenanceVisible?: boolean }): GameCard {
+  const status = listedCatalogStatus(game);
+  const gameCode = clean(game.gameCode || "", 80);
+  return {
+    gameKey: game.gameId,
+    name: game.name,
+    vendor: game.providerCode,
+    ...(gameCode ? { gameCode } : {}),
+    statusText: status.statusText,
+    href: game.entryPath,
+    foundVia: "接口清单",
+    recognition: `出现在 ${(game.foundInCategories || []).join("、") || "未分类"}。status=${game.status || "空"}，provider_status=${game.providerStatus || "空"}。`,
+    catalogStatus: status.catalogStatus,
+  };
 }
 
 export function listedCatalogStatus(game: { maintenanceVisible?: boolean; status?: string }): { catalogStatus: CatalogStatus; statusText: string } {
@@ -198,21 +417,53 @@ export function vendorRuleCovers(ruleVendor: string, cardVendor: string) {
 
 const MONEY_LABEL = /存款|提款|提现|充值|下注|投注|领取/;
 
+/** utm_* 是投放来源，gclid 是 Google 点击标识，fbclid 是 Facebook 点击标识，_ga 是 Analytics 客户端标识。它们不区分目录页。page、category 等业务参数保留。 */
+function isCatalogTrackingParam(name: string) {
+  const key = name.toLowerCase();
+  return key.startsWith("utm_") || key === "gclid" || key === "fbclid" || key === "_ga";
+}
+
+/** 路径加查询一起比较。第二参是解析基准，可以是源站，也可以是当前页完整地址。参数按键排序。hash 不参与比较。尾部斜杠保留，不与无斜杠地址合并。 */
+export function catalogPageKey(raw: string, base = "http://local") {
+  let url: URL;
+  try {
+    url = new URL(raw, base);
+  } catch {
+    return raw.split("#")[0];
+  }
+  const entries = [...url.searchParams.entries()].filter(([key]) => !isCatalogTrackingParam(key));
+  entries.sort((left, right) => left[0] === right[0] ? left[1].localeCompare(right[1]) : left[0].localeCompare(right[0]));
+  const params = new URLSearchParams();
+  for (const [key, value] of entries) params.append(key, value);
+  const search = params.toString();
+  return search ? `${url.pathname}?${search}` : url.pathname || "/";
+}
+
+function resolutionBase(currentPath: string, origin: string) {
+  try {
+    return new URL(currentPath, origin).toString();
+  } catch {
+    return origin;
+  }
+}
+
 export function selectCatalogLinks(origin: string, anchors: Array<{ text?: string; href?: string }>, currentPath: string) {
   const links: Array<{ path: string; kind: "category" | "page" | "more"; text: string }> = [];
   const skipped: Array<{ path: string; reason: string }> = [];
   const seen = new Set<string>();
+  const base = resolutionBase(currentPath, origin);
   for (const item of anchors) {
     const text = String(item.text || "").replace(/\s+/g, " ").trim();
-    const decision = decideHref(origin, String(item.href || ""));
+    const decision = decideHref(origin, String(item.href || ""), base);
     if (decision.kind === "unsafe" || MONEY_LABEL.test(text)) {
       const path = decision.kind === "same" ? `${decision.url.pathname}${decision.url.search}` : String(item.href || "").split("?")[0].slice(0, 80);
       if (path) skipped.push({ path, reason: "资金或活动入口，未进入" });
       continue;
     }
     if (decision.kind !== "same") continue;
-    const path = `${decision.url.pathname}${decision.url.search}`;
-    if (!path || path === currentPath || seen.has(path)) continue;
+    const path = catalogPageKey(`${decision.url.pathname}${decision.url.search}`, base);
+    const here = catalogPageKey(currentPath, base);
+    if (!path || path === here || seen.has(path)) continue;
     const kind = catalogLinkKind(text, path);
     if (!kind) continue;
     seen.add(path);
@@ -303,12 +554,12 @@ export function isAllowedGameHost(host: string) {
   return allowedGameHosts().some((item) => item === value || item === hostname);
 }
 
-export function decideHref(origin: string, href: string): HrefDecision {
+export function decideHref(origin: string, href: string, base = origin): HrefDecision {
   const text = href.trim();
   if (!text || text.startsWith("javascript:") || text.startsWith("data:")) return { kind: "invalid" };
   let url: URL;
   try {
-    url = new URL(text, origin);
+    url = new URL(text, base);
   } catch {
     return { kind: "invalid" };
   }
@@ -447,12 +698,32 @@ export type LaunchObservation = {
 
 const LAUNCH_ERROR = /游戏打开失败|无法打开|加载失败|打开失败|页面不存在|访问出错/;
 
+/** 启动页上的 Loading / 加载中。加载失败文案不走这里。 */
+export function stillLoadingExcerpt(text: string) {
+  if (/加载失败|加载游戏时出错|无法打开|打开失败/.test(text)) return "";
+  const match = text.match(/\bloading\.{1,3}|加载中|正在加载/i);
+  return match ? match[0].slice(0, 40) : "";
+}
+
+/** 游戏 iframe 或游戏页上的加载失败文案。再试一次、返回大厅单独出现不算。 */
+export const GAME_LOAD_FAILURE_SOURCE = "加载游戏时出错|请稍后再试或(?:试)?玩其他游戏";
+
+export function gameLoadFailureExcerpt(text: string) {
+  const match = text.match(new RegExp(GAME_LOAD_FAILURE_SOURCE));
+  return match ? match[0].slice(0, 80) : "";
+}
+
 export function assessLaunchSignals(input: LaunchObservation) {
   if (input.offOrigin) return { verdict: "failed" as const, basis: "页面离开了已授权域名，本游戏已停止" };
-  const explicit = LAUNCH_ERROR.test(`${input.text} ${input.title}`);
-  const bodyReady = input.visibleSurface && input.meaningfulPaint && !input.flatPlaceholder && !input.brokenMedia && !explicit;
+  const visible = `${input.text} ${input.title}`;
+  const loadFailure = gameLoadFailureExcerpt(visible);
+  const explicit = Boolean(loadFailure) || LAUNCH_ERROR.test(visible);
+  const loading = stillLoadingExcerpt(visible);
+  const bodyReady = input.visibleSurface && input.meaningfulPaint && !input.flatPlaceholder && !input.brokenMedia && !explicit && !loading;
   if (bodyReady) return { verdict: "passed" as const, basis: "游戏主体已渲染：可见画面有实际内容，且不是空白、占位或损坏图标。地址、标题或外层容器不能单独算成功。" };
+  if (loadFailure) return { verdict: "failed" as const, basis: "游戏画面显示加载失败" };
   if (explicit) return { verdict: "failed" as const, basis: "页面出现打开失败或错误提示，且没有游戏主体已就绪的证据" };
+  if (loading) return { verdict: "pending" as const, basis: `画面仍显示${loading}，不能记为进入成功` };
   if (input.brokenMedia && (input.flatPlaceholder || !input.meaningfulPaint)) {
     return { verdict: "pending" as const, basis: "页面仍是空白或灰色占位，并看到损坏图片。期限前继续观察，不因单一颜色或选择器直接判失败。" };
   }
@@ -654,6 +925,220 @@ export function countCards(cards: GameCard[]) {
     unknown: cards.filter((item) => item.catalogStatus === "UNKNOWN").length,
     total: cards.length,
   };
+}
+
+const LAUNCH_QUERY_KEYS = new Set(["gameId", "gameName", "gameCode", "providerCode"]);
+
+export type LaunchRouteRead = {
+  onGameRoute: boolean;
+  pathGameId: string | null;
+  queryGameId: string | null;
+  routeGameName: string | null;
+  routeGameCode: string | null;
+  routeProviderCode: string | null;
+};
+
+export function readLaunchRoute(raw: string): LaunchRouteRead {
+  const empty: LaunchRouteRead = { onGameRoute: false, pathGameId: null, queryGameId: null, routeGameName: null, routeGameCode: null, routeProviderCode: null };
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return empty;
+  }
+  const onGameRoute = /\/game\/[^/?#]+/.test(url.pathname);
+  const slug = url.pathname.split("/").filter(Boolean).pop() || "";
+  const numeric = /^(\d+)/.exec(slug);
+  const picked = { gameId: null as string | null, gameName: null as string | null, gameCode: null as string | null, providerCode: null as string | null };
+  if (onGameRoute) {
+    for (const [key, value] of url.searchParams) {
+      if (!LAUNCH_QUERY_KEYS.has(key)) continue;
+      const text = clean(value, 80);
+      if (text) picked[key as keyof typeof picked] = text;
+    }
+  }
+  return {
+    onGameRoute,
+    pathGameId: onGameRoute && numeric ? numeric[1] : null,
+    queryGameId: picked.gameId,
+    routeGameName: picked.gameName,
+    routeGameCode: picked.gameCode,
+    routeProviderCode: picked.providerCode,
+  };
+}
+
+/** 只比较路径里的游戏 ID 和目录 gameId。查询参数 ID 不参与这个值。 */
+export function pathIdConflict(catalogGameId: string, pathGameId: string | null): boolean | null {
+  if (!pathGameId || !clean(catalogGameId, 80)) return null;
+  return pathGameId !== clean(catalogGameId, 80);
+}
+
+/** 查询参数 gameId 与目录 gameId。参数不存在时是 null，不写进 idConflict。 */
+export function queryIdConflict(catalogGameId: string, queryGameId: string | null): boolean | null {
+  if (!queryGameId || !clean(catalogGameId, 80)) return null;
+  return queryGameId !== clean(catalogGameId, 80);
+}
+
+export type IframeLoad = "SUCCESS" | "FAILED" | "TIMEOUT" | "UNKNOWN";
+
+export function resolveIframeLoad(input: { observed: "SUCCESS" | "FAILED" | "UNKNOWN"; budgetEnded: boolean }): IframeLoad {
+  if (input.observed === "SUCCESS" || input.observed === "FAILED") return input.observed;
+  return input.budgetEnded ? "TIMEOUT" : "UNKNOWN";
+}
+
+export type IframeCycle = {
+  host: string | null;
+  path: string | null;
+  load: "SUCCESS" | "FAILED" | "UNKNOWN";
+  generation: number;
+};
+
+/** 同一 Frame 开始新文档时换代并把 load 放回 UNKNOWN。同一代只更新地址。 */
+export function beginIframeDocument(
+  note: IframeCycle | null,
+  endpoint: { host: string | null; path: string | null },
+  documentChanged: boolean,
+): IframeCycle {
+  if (!note || documentChanged) {
+    return {
+      host: endpoint.host,
+      path: endpoint.path,
+      load: "UNKNOWN",
+      generation: note ? note.generation + 1 : 1,
+    };
+  }
+  if (!endpoint.host && !endpoint.path) return note;
+  return { ...note, host: endpoint.host, path: endpoint.path };
+}
+
+/** 只有这一代自己的文档 load 完成才能写成 SUCCESS。迟到的上一代 Promise 原样返回。 */
+export function completeIframeDocument(
+  note: IframeCycle,
+  generation: number,
+  endpoint: { host: string | null; path: string | null },
+  documentReady: boolean,
+): IframeCycle {
+  if (note.generation !== generation || !documentReady || note.load === "FAILED") return note;
+  const known = Boolean(endpoint.host || endpoint.path);
+  return {
+    ...note,
+    host: known ? endpoint.host : note.host,
+    path: known ? endpoint.path : note.path,
+    load: "SUCCESS",
+  };
+}
+
+/** 文档请求失败只记在当前这一代。上一代的失败事件不改新文档。 */
+export function failIframeDocument(note: IframeCycle, generation: number): IframeCycle {
+  if (note.generation !== generation) return note;
+  return { ...note, load: "FAILED" };
+}
+
+export function iframeFailureApplies(seenUrl: string, failedUrl: string, retiredUrl = false) {
+  if (!failedUrl) return false;
+  if (retiredUrl && failedUrl !== seenUrl) return false;
+  return true;
+}
+
+export function publishIframeLoads(
+  notes: Array<{ host: string | null; path: string | null; load: "SUCCESS" | "FAILED" | "UNKNOWN" }>,
+  budgetEnded: boolean,
+): LaunchIframe[] {
+  return notes.map((note) => ({
+    host: note.host,
+    path: note.path,
+    load: resolveIframeLoad({ observed: note.load, budgetEnded }),
+  }));
+}
+
+export function publicFrameUrl(raw: string) {
+  if (!raw || raw === "about:blank") return raw || "";
+  try {
+    const url = new URL(raw, "http://local");
+    const secret = /token|cookie|password|passwd|secret|auth|session|bearer|otp|authorization|balance/i.test(`${url.pathname}${url.search}`);
+    const path = secret ? `${url.pathname.split("/").slice(0, 2).join("/")}/[已脱敏]` : url.pathname;
+    return `${url.origin === "http://local" ? "" : url.origin}${path}`.slice(0, 180);
+  } catch {
+    return raw.split("?")[0].slice(0, 180);
+  }
+}
+
+export function frameEndpoint(redacted: string): { host: string | null; path: string | null } {
+  if (!redacted || redacted === "about:blank") return { host: null, path: null };
+  if (redacted.startsWith("/")) return { host: null, path: redacted };
+  try {
+    const url = new URL(redacted);
+    const path = redacted.startsWith(url.origin) ? redacted.slice(url.origin.length) || "/" : url.pathname;
+    return { host: url.host || null, path: path || null };
+  } catch {
+    return { host: null, path: null };
+  }
+}
+
+export type LaunchIframe = { host: string | null; path: string | null; load: IframeLoad };
+
+export type LaunchMeta = {
+  kind: "launch-meta";
+  catalogGameCode: string | null;
+  routeGameId: string | null;
+  routeGameName: string | null;
+  routeGameCode: string | null;
+  routeProviderCode: string | null;
+  queryGameId: string | null;
+  idConflict: boolean | null;
+  queryIdConflict: boolean | null;
+  iframeCount: number;
+  iframes: LaunchIframe[];
+  launch?: LaunchAttempt;
+};
+
+export function buildLaunchMeta(input: {
+  catalogGameId: string;
+  catalogGameCode?: string | null;
+  pathGameId: string | null;
+  queryGameId: string | null;
+  routeGameName: string | null;
+  routeGameCode: string | null;
+  routeProviderCode: string | null;
+  iframes: LaunchIframe[];
+  launch?: LaunchAttempt | null;
+}): LaunchMeta {
+  const iframes = input.iframes.slice(0, 6);
+  const meta: LaunchMeta = {
+    kind: "launch-meta",
+    catalogGameCode: clean(input.catalogGameCode || "", 80) || null,
+    routeGameId: input.pathGameId,
+    routeGameName: input.routeGameName,
+    routeGameCode: input.routeGameCode,
+    routeProviderCode: input.routeProviderCode,
+    queryGameId: input.queryGameId,
+    idConflict: pathIdConflict(input.catalogGameId, input.pathGameId),
+    queryIdConflict: queryIdConflict(input.catalogGameId, input.queryGameId),
+    iframeCount: iframes.length,
+    iframes,
+  };
+  if (input.launch) meta.launch = input.launch;
+  return meta;
+}
+
+export function appendLaunchMeta(notes: unknown[], meta: LaunchMeta | null): unknown[] {
+  if (!meta) return notes;
+  if (notes.some((note) => note && typeof note === "object" && (note as { kind?: string }).kind === "launch-meta")) return notes;
+  return [...notes, meta];
+}
+
+export function isAuxiliaryNetworkNote(kind: string | undefined) {
+  return kind === "surface" || kind === "evidence" || kind === "launch-meta";
+}
+
+export function visibleStoredRequests(network: unknown): Array<{ method: string; path: string; status: number; durationMs: number }> {
+  if (!Array.isArray(network)) return [];
+  return network.flatMap((note) => {
+    if (!note || typeof note !== "object") return [];
+    const row = note as { kind?: string; method?: string; path?: string; status?: number; durationMs?: number };
+    if (isAuxiliaryNetworkNote(row.kind) || !row.path) return [];
+    return [{ method: String(row.method || ""), path: String(row.path).slice(0, 180), status: Number(row.status || 0), durationMs: Number(row.durationMs || 0) }];
+  });
 }
 
 function clean(value: string, max: number) {

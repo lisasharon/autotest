@@ -1,6 +1,6 @@
 import { handle, readJson } from "@/lib/http";
 import { requireUser } from "@/server/access";
-import { confirmGameCriterion, createManualDraft, discardTeachingRecord, editTeachingRecord, generateTeachingDraft, listTeachingState, previewCriterionMatch } from "@/server/game-check";
+import { confirmGameCriterion, createManualDraft, deleteTeachingRecord, discardTeachingRecord, editTeachingRecord, generateTeachingDraft, listTeachingState, previewCriterionMatch } from "@/server/game-check";
 import { listParserRules, retireParserRule, saveParserRule } from "@/server/game-parser";
 
 export const GET = handle(async (request) => {
@@ -20,6 +20,7 @@ export const POST = handle(async (request) => {
   if (action === "preview-match") return previewCriterionMatch(user, body);
   if (action === "confirm") return confirmGameCriterion(user, body);
   if (action === "discard") return discardTeachingRecord(user, body);
+  if (action === "delete-record") return deleteTeachingRecord(user, body);
   if (action === "generate-draft") return generateTeachingDraft(user, body);
   if (action === "edit") return editTeachingRecord(user, body);
   if (action === "manual") return createManualDraft(user, body);

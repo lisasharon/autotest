@@ -1,4 +1,5 @@
-import { canLaunchGame, requestGroup, statusBasis, type CatalogStatus, type RequestPhase, type RequestPurpose } from "@/lib/game-catalog";
+import { canLaunchGame, isAuxiliaryNetworkNote, requestGroup, statusBasis, type CatalogStatus, type RequestPhase, type RequestPurpose } from "@/lib/game-catalog";
+import { LAUNCH_STAGES, type LaunchStage } from "@/lib/game-launch-state";
 import { formatTime } from "@/lib/labels";
 
 export const PAGE_SIZES = [10, 20, 50] as const;
@@ -24,10 +25,11 @@ export type DiscoveryQuery = {
 
 export type DiscoveryCommand = DiscoveryQuery & {
   section: "games" | "requests" | "results" | "unclassified";
-  result: "" | "PASSED" | "FAILED" | "LEFT" | "TIMEOUT" | "SKIPPED" | "NEEDS_HUMAN" | "UNCHECKED" | "CHECKING";
+  result: "" | "PASSED" | "NOT_PASSED" | "FAILED" | "LEFT" | "TIMEOUT" | "SKIPPED" | "NEEDS_HUMAN" | "UNCHECKED" | "CHECKING";
   format: "" | "tsv" | "json";
   scope: "filtered" | "all" | "selected";
   keys: string[];
+  vendor: string;
 };
 
 export type DiscoveryGameRow = {
@@ -35,6 +37,7 @@ export type DiscoveryGameRow = {
   name: string;
   gameKey: string;
   vendor: string;
+  vendorName?: string;
   catalogStatus: CatalogStatus;
   statusText: string;
   statusBasis: string;
@@ -102,8 +105,11 @@ export function parseDiscoveryCommand(input: unknown): { command: DiscoveryComma
   if (body.originClass && !originClass) return { error: "请求来源筛选不合法" };
   const statusCode = String(body.statusCode || "").trim();
   if (statusCode && !/^\d{3}$/.test(statusCode)) return { error: "状态码筛选必须是三位数字" };
-  const result = body.result === "PASSED" || body.result === "FAILED" || body.result === "LEFT" || body.result === "TIMEOUT" || body.result === "SKIPPED" || body.result === "NEEDS_HUMAN" || body.result === "UNCHECKED" || body.result === "CHECKING" ? body.result : "";
+  const result = body.result === "PASSED" || body.result === "NOT_PASSED" || body.result === "FAILED" || body.result === "LEFT" || body.result === "TIMEOUT" || body.result === "SKIPPED" || body.result === "NEEDS_HUMAN" || body.result === "UNCHECKED" || body.result === "CHECKING" ? body.result : "";
   if (body.result && !result) return { error: "进入结果筛选不合法" };
+  const rawQuery = String(body.q || "").trim().slice(0, 4000);
+  const listedIds = gameIdList(rawQuery);
+  if (listedIds && listedIds.length > GAME_ID_SEARCH_LIMIT) return { error: `一次最多搜索 ${GAME_ID_SEARCH_LIMIT} 个游戏 ID` };
   const keys = Array.isArray(body.keys) ? body.keys.map((item) => String(item).slice(0, 120)).filter(Boolean).slice(0, 100) : [];
   if (scope === "selected" && keys.length === 0) return { error: "没有选中的行" };
   return {
@@ -114,7 +120,7 @@ export function parseDiscoveryCommand(input: unknown): { command: DiscoveryComma
       keys,
       page,
       pageSize: pageSize as DiscoveryQuery["pageSize"],
-      q: String(body.q || "").trim().slice(0, 80),
+      q: listedIds ? listedIds.join(" ") : rawQuery.slice(0, 80),
       status,
       purpose,
       includeStatic: body.includeStatic === true || body.includeStatic === "1",
@@ -126,8 +132,32 @@ export function parseDiscoveryCommand(input: unknown): { command: DiscoveryComma
       path: String(body.path || "").trim().slice(0, 120),
       originClass,
       result,
+      vendor: String(body.vendor || "").trim().slice(0, 40),
     },
   };
+}
+
+export const GAME_ID_SEARCH_LIMIT = 100;
+
+export function gameIdList(query: string) {
+  const tokens = query.trim().split(/[\s,，;；、]+/).map((item) => item.trim()).filter(Boolean);
+  if (tokens.length < 2 || !tokens.every((token) => /^\d{3,20}$/.test(token))) return null;
+  return [...new Set(tokens)];
+}
+
+export type DiscoveryVendor = { code: string; name: string };
+
+export function discoveryVendors(games: Array<{ vendor?: string; vendorName?: string }>): DiscoveryVendor[] {
+  const names = new Map<string, string>();
+  for (const game of games) {
+    const code = String(game.vendor || "").trim();
+    if (!code) continue;
+    const name = String(game.vendorName || "").trim();
+    if (!names.has(code) || (name && names.get(code) === code)) names.set(code, name || code);
+  }
+  return [...names.entries()]
+    .map(([code, name]) => ({ code, name: name || code }))
+    .sort((left, right) => left.name.localeCompare(right.name, "zh"));
 }
 
 export function gameRowId(game: { gameKey?: string; name?: string }) {
@@ -167,7 +197,9 @@ export function presentDiscovery(input: {
     const filtered = filterGames(games, input.command);
     const chosen = pickScope(games, filtered, input.command);
     const text = input.command.format === "tsv" ? gamesToTsv(chosen) : input.command.format === "json" ? JSON.stringify(chosen) : "";
-    return { summary, total: input.command.format ? chosen.length : filtered.length, items: input.command.format ? chosen : filtered.slice((input.command.page - 1) * input.command.pageSize, input.command.page * input.command.pageSize), text };
+    const idSearch = Boolean(gameIdList(input.command.q));
+    const items = input.command.format ? chosen : idSearch ? filtered : filtered.slice((input.command.page - 1) * input.command.pageSize, input.command.page * input.command.pageSize);
+    return { summary, total: input.command.format ? chosen.length : filtered.length, items, text, vendors: discoveryVendors(games) };
   }
   const filtered = filterRequests(requests, input.command);
   const chosen = pickScope(requests, filtered, input.command);
@@ -189,13 +221,25 @@ export function discoverySummary(games: DiscoveryGameRow[], requests: DiscoveryR
   };
 }
 
-function filterGames(games: DiscoveryGameRow[], query: DiscoveryQuery) {
+function filterGames(games: DiscoveryGameRow[], query: DiscoveryQuery & { vendor?: string }) {
+  const ids = gameIdList(query.q);
+  if (ids) {
+    const rank = new Map(ids.map((id, index) => [id, index]));
+    return games
+      .filter((game) => sameVendor(game, query.vendor || "") && (!query.status || game.catalogStatus === query.status) && rank.has(game.gameKey))
+      .sort((left, right) => (rank.get(left.gameKey) ?? 0) - (rank.get(right.gameKey) ?? 0));
+  }
   const keyword = query.q.toLowerCase();
   return games.filter((game) => {
+    if (!sameVendor(game, query.vendor || "")) return false;
     if (query.status && game.catalogStatus !== query.status) return false;
     if (!keyword) return true;
-    return [game.name, game.gameKey, game.vendor].some((value) => value.toLowerCase().includes(keyword));
+    return [game.name, game.gameKey].some((value) => value.toLowerCase().includes(keyword));
   });
+}
+
+function sameVendor(game: DiscoveryGameRow, vendor: string) {
+  return !vendor || game.vendor === vendor;
 }
 
 function filterRequests(requests: DiscoveryRequestRow[], query: DiscoveryQuery) {
@@ -234,11 +278,23 @@ export function catalogStateLabel(status: CatalogStatus) {
   return "页面未标注状态";
 }
 
-export function checkStateLabel(input: { checkStatus?: string; skipReason?: string; catalogStatus?: string; summary?: string; durationMs?: number | null; evidence?: string }) {
+export function checkStateLabel(input: { checkStatus?: string; skipReason?: string; catalogStatus?: string; summary?: string; durationMs?: number | null; evidence?: string; launchStage?: LaunchStage | null }) {
   return classifyDisplayedResult(input).resultLabel;
 }
 
-export function classifyDisplayedResult(input: { checkStatus?: string; skipReason?: string; summary?: string; catalogStatus?: string; durationMs?: number | null; evidence?: string; screenshotPath?: string }) {
+function isLaunchStage(value: unknown): value is LaunchStage {
+  return typeof value === "string" && (LAUNCH_STAGES as readonly string[]).includes(value);
+}
+
+export function displayedLaunchStage(row: { launchStage?: unknown; network?: unknown }): LaunchStage | null | undefined {
+  if ("launchStage" in row) return isLaunchStage(row.launchStage) ? row.launchStage : null;
+  if (!Array.isArray(row.network)) return undefined;
+  const meta = row.network.find((note) => note && typeof note === "object" && (note as { kind?: string }).kind === "launch-meta") as { launch?: { stage?: unknown } } | undefined;
+  if (!meta) return undefined;
+  return isLaunchStage(meta.launch?.stage) ? meta.launch.stage : null;
+}
+
+export function classifyDisplayedResult(input: { checkStatus?: string; skipReason?: string; summary?: string; catalogStatus?: string; durationMs?: number | null; evidence?: string; screenshotPath?: string; launchStage?: LaunchStage | null }) {
   const status = input.checkStatus || "";
   const reason = `${input.skipReason || ""} ${input.summary || ""}`;
   const catalog = input.catalogStatus || "";
@@ -250,13 +306,14 @@ export function classifyDisplayedResult(input: { checkStatus?: string; skipReaso
   if (!attempted) return { result: "UNCHECKED" as const, resultLabel: "未检查", executed: false };
   if (status === "CHECKING" || status === "RUNNING") return { result: "CHECKING" as const, resultLabel: "检查中", executed: true };
   if (/等待继续确认|需要人工继续/.test(reason)) return { result: "NEEDS_HUMAN" as const, resultLabel: "需要人工继续", executed: true };
-  if (/超时/.test(`${reason} ${input.evidence || ""}`)) return { result: "TIMEOUT" as const, resultLabel: "加载超时", executed: true };
+  if (/加载超时/.test(reason)) return { result: "TIMEOUT" as const, resultLabel: "加载超时", executed: true };
+  if (/加载失败|加载游戏时出错/.test(reason)) return { result: "FAILED" as const, resultLabel: "加载失败", executed: true };
+  if (/加载中|仍在加载|一直加载|\bloading\.{1,3}/i.test(reason)) return { result: "LOADING" as const, resultLabel: "加载中", executed: true };
+  if (status === "PASSED" && input.launchStage === "UNKNOWN") return { result: "LOADING" as const, resultLabel: "加载中", executed: true };
   if (/站点已离开游戏路由/.test(reason)) return { result: "LEFT" as const, resultLabel: "站点已离开", executed: true };
-  if (/游戏入口已打开|入口已打开/.test(reason)) return { result: "NEEDS_HUMAN" as const, resultLabel: "游戏入口已打开", executed: true };
+  if (/游戏入口已打开|入口已打开/.test(reason)) return { result: "PASSED" as const, resultLabel: "进入成功", executed: true };
   if (status === "NEEDS_HUMAN") return { result: "NEEDS_HUMAN" as const, resultLabel: "待人工确认", executed: true };
   if (status === "PASSED") {
-    const text = `${input.summary || ""} ${input.evidence || ""}`;
-    if (/入口已打开/.test(text) && !/进入成功|画面已就绪|界面已渲染|游戏主体已渲染|游戏主体已就绪/.test(text)) return { result: "NEEDS_HUMAN" as const, resultLabel: "游戏入口已打开", executed: true };
     return { result: "PASSED" as const, resultLabel: "进入成功", executed: true };
   }
   return { result: "FAILED" as const, resultLabel: "进入失败", executed: true };
@@ -269,6 +326,7 @@ export type CheckTally = {
   opened: number;
   failed: number;
   timeout: number;
+  loading: number;
   skipped: number;
   needsHuman: number;
   unchecked: number;
@@ -277,14 +335,14 @@ export type CheckTally = {
 };
 
 export function tallyCheckResults(rows: Array<{ resultLabel: string }>): CheckTally {
-  const tally: CheckTally = { total: rows.length, checked: 0, passed: 0, opened: 0, failed: 0, timeout: 0, skipped: 0, needsHuman: 0, unchecked: 0, checking: 0, left: 0 };
+  const tally: CheckTally = { total: rows.length, checked: 0, passed: 0, opened: 0, failed: 0, timeout: 0, loading: 0, skipped: 0, needsHuman: 0, unchecked: 0, checking: 0, left: 0 };
   for (const row of rows) {
-    if (row.resultLabel === "进入成功" || row.resultLabel === "画面已就绪") { tally.passed += 1; tally.checked += 1; }
-    else if (row.resultLabel === "入口已打开" || row.resultLabel === "游戏入口已打开") { tally.opened += 1; tally.checked += 1; }
-    else if (row.resultLabel === "加载超时" || row.resultLabel === "超时") { tally.timeout += 1; tally.checked += 1; }
+    if (row.resultLabel === "加载中") { tally.loading += 1; tally.checked += 1; }
+    else if (row.resultLabel === "进入成功" || row.resultLabel === "画面已就绪" || row.resultLabel === "启动成功" || row.resultLabel === "入口已打开" || row.resultLabel === "游戏入口已打开") { tally.passed += 1; tally.checked += 1; }
+    else if (row.resultLabel === "加载超时" || row.resultLabel === "超时" || row.resultLabel === "启动超时") { tally.timeout += 1; tally.checked += 1; }
     else if (row.resultLabel === "站点已离开") { tally.left += 1; tally.checked += 1; }
-    else if (row.resultLabel === "进入失败") { tally.failed += 1; tally.checked += 1; }
-    else if (row.resultLabel === "待确认" || row.resultLabel === "待人工确认" || row.resultLabel === "需要人工继续") { tally.needsHuman += 1; tally.checked += 1; }
+    else if (row.resultLabel === "进入失败" || row.resultLabel === "加载失败" || row.resultLabel === "定位失败" || row.resultLabel === "没找到卡片" || row.resultLabel === "启动失败") { tally.failed += 1; tally.checked += 1; }
+    else if (row.resultLabel === "待确认" || row.resultLabel === "待人工确认" || row.resultLabel === "需要人工继续" || row.resultLabel === "未确认") { tally.needsHuman += 1; tally.checked += 1; }
     else if (row.resultLabel === "检查中") { tally.checking += 1; tally.checked += 1; }
     else if (row.resultLabel === "已跳过") tally.skipped += 1;
     else tally.unchecked += 1;
@@ -329,14 +387,15 @@ function normalizeGames(value: unknown, confirmed: Set<string>): DiscoveryGameRo
       name,
       gameKey,
       vendor: cell(row.vendor),
+      vendorName: cell(row.vendorName),
       catalogStatus,
       statusText: statusLabel,
       statusBasis: statusBasis(statusLabel, catalogStatus),
       foundVia: row.foundVia === "页面链接" || row.foundVia === "页面卡片" ? row.foundVia : "页面渲染",
       recognition: cell(row.recognition),
       discoveredAt: cell(row.discoveredAt),
-      checkResult: checkStateLabel({ checkStatus: String(row.checkStatus || ""), skipReason: cell(row.skipReason), summary: cell(row.summary), catalogStatus, durationMs: row.durationMs == null ? null : Number(row.durationMs), evidence: cell(row.evidence) }),
-      checkedAt: classifyDisplayedResult({ checkStatus: String(row.checkStatus || ""), skipReason: cell(row.skipReason), summary: cell(row.summary), catalogStatus, durationMs: row.durationMs == null ? null : Number(row.durationMs), evidence: cell(row.evidence) }).executed ? cell(row.checkedAt || row.discoveredAt) : "",
+      checkResult: checkStateLabel({ checkStatus: String(row.checkStatus || ""), skipReason: cell(row.skipReason), summary: cell(row.summary), catalogStatus, durationMs: row.durationMs == null ? null : Number(row.durationMs), evidence: cell(row.evidence), launchStage: displayedLaunchStage(row) }),
+      checkedAt: classifyDisplayedResult({ checkStatus: String(row.checkStatus || ""), skipReason: cell(row.skipReason), summary: cell(row.summary), catalogStatus, durationMs: row.durationMs == null ? null : Number(row.durationMs), evidence: cell(row.evidence), launchStage: displayedLaunchStage(row) }).executed ? cell(row.checkedAt || row.discoveredAt) : "",
       executable: canLaunchGame(catalogStatus, isConfirmed),
       confirmed: isConfirmed,
     }];
@@ -425,6 +484,8 @@ export type CheckResultRow = {
   evidence: string;
   requestSummary: string;
   failureReason: string;
+  resultDetail: string;
+  category: string;
   checkedAt: string;
   hasScreenshot: boolean;
   stage: string;
@@ -473,21 +534,81 @@ export function reportHeadings(input: { status: string; discovered: number; atte
   return { catalog, check, showPassed: input.attempted > 0 && input.status === "PASSED" && check === "已完成" };
 }
 
-export function reportNextAction(input: { check: string; catalog: string; errorMessage?: string; missingPages?: number[]; ruleVersion?: number }) {
-  if (/授权|无法连接|连接失效/.test(input.errorMessage || "")) return { text: "授权浏览器已失效：请重新授权", href: "/automation/games?tab=check", label: "重新授权" };
+export function catalogReturnStop(message: string) {
+  return /没有在期限内回到目录|目录页没有打开/.test(message);
+}
+
+export type HistoryReportPhase = "running" | "done" | "interrupted";
+
+export function historyReportPhase(input: { status: string; finishedAt?: Date | string | null; remaining?: boolean }): HistoryReportPhase {
+  if (!input.finishedAt && (input.status === "QUEUED" || input.status === "RUNNING")) return "running";
+  if (input.status === "CANCELLED" || input.status === "NEEDS_HUMAN") return "interrupted";
+  if (input.status === "PASSED") return "done";
+  if (input.status === "FAILED" && input.remaining === false) return "done";
+  return "interrupted";
+}
+
+export const historyReportLabel: Record<HistoryReportPhase, string> = {
+  running: "执行中",
+  done: "已完成",
+  interrupted: "中断",
+};
+
+export function interruptedCheckCanResume(input: { phase: HistoryReportPhase; remaining: boolean; hasNewerTask: boolean }) {
+  return input.phase === "interrupted" && input.remaining && !input.hasNewerTask;
+}
+
+export function isContinuePrompt(action: { action?: string; label?: string; text?: string } | null | undefined) {
+  if (!action) return false;
+  if (action.action === "resume") return true;
+  return /继续|重新授权|去授权/.test(action.label || "") || /可以继续|继续检查|继续抽查/.test(action.text || "");
+}
+
+export function reportContinueAction<T extends { action?: string; label?: string; text?: string }>(input: {
+  canContinue: boolean;
+  unchecked: number;
+  authReady: boolean;
+  nextAction: T | null;
+}): T | { text: string; href: string; label: string; action?: "resume" } | null {
+  if (!input.canContinue) return input.nextAction && isContinuePrompt(input.nextAction) ? null : input.nextAction;
+  if (input.nextAction && isContinuePrompt(input.nextAction)) return input.nextAction;
+  const left = input.unchecked > 0 ? `还有 ${input.unchecked} 个游戏没点。` : "还有游戏没点完。";
+  if (!input.authReady) return { text: `这次抽查中断了。${left}请先连上授权浏览器。`, href: "/automation/browser", label: "去授权浏览器" };
+  return { text: `这次抽查中断了。${left}可以继续完成抽查。`, href: "", label: "继续抽查", action: "resume" };
+}
+
+export function reportNextAction(input: { check: string; catalog: string; errorMessage?: string; missingPages?: number[]; ruleVersion?: number; grant?: string; connection?: string; unchecked?: number }) {
+  const authReady = input.grant === "AUTHORIZED" && input.connection === "owned";
+  const authStopped = /授权|无法连接|连接失效/.test(input.errorMessage || "");
+  if (authStopped && !authReady) return { text: "授权浏览器已失效：请重新授权", href: "/automation/browser", label: "重新授权" };
+  if (authStopped && authReady && (input.check === "已停止" || input.check === "等待人工处理")) {
+    const left = input.unchecked && input.unchecked > 0 ? `还有 ${input.unchecked} 个游戏没点。` : "还有游戏没点完。";
+    return { text: `授权浏览器已连上。${left}可以继续检查。`, href: "", label: "继续检查", action: "resume" as const };
+  }
+  if ((input.check === "已停止" || input.check === "等待人工处理") && catalogReturnStop(input.errorMessage || "")) {
+    const left = input.unchecked && input.unchecked > 0 ? `还有 ${input.unchecked} 个游戏没点。` : "后面的游戏还没点完。";
+    const text = `抽查停了。浏览器没有回到游戏目录，${left}已经记下的结果还在。`;
+    if (!authReady) return { text, href: "/automation/browser", label: "去授权浏览器" };
+    return { text, href: "", label: "继续抽查", action: "resume" as const };
+  }
   if (input.catalog === "失败") return { text: "目录采集失败：请重新读取目录", href: "/automation/games?tab=catalog", label: "补齐目录" };
   if (input.catalog === "不完整") {
     const pages = input.missingPages?.length ? `还缺第 ${input.missingPages.slice(0, 8).join("、")} 页` : "目录还没扫完";
     return { text: `目录不完整：${pages}，补齐后才能开始`, href: "/automation/games?tab=catalog", label: "补齐目录" };
   }
-  if (input.check === "未开始") return { text: "目录已完成，游戏检查未开始", href: "/automation/games?tab=check", label: "去开始检查" };
-  if (input.check === "等待人工处理") return { text: "有游戏在检查过程中需要人工确认", href: "#results", label: "查看结果" };
+  if (input.check === "未开始") return { text: authReady ? "授权浏览器已连上，游戏检查还没开始" : "目录已完成，游戏检查未开始", href: "/automation/games?tab=catalog", label: "去开始检查" };
+  if (input.check === "等待人工处理" || input.check === "已停止") {
+    const specific = (input.errorMessage || "").trim();
+    if (input.check === "已停止" && !specific) return null;
+    return { text: specific || "有游戏在检查过程中需要人工确认", href: "#results", label: "查看结果" };
+  }
   return null;
 }
 
 export function publicStopReason(message: string) {
   if (message.includes("登录浏览器已关闭")) return "Worker 无法连接授权浏览器。原记录把连接失败写成了浏览器已关闭；窗口是否仍开着要看当前会话，这条历史结论没有改写。";
   if (message.includes("检查数量超出上限")) return "抽查计划没有跑完。续跑时被检查数量上限拦住，已经进入的游戏仍记在结果里。";
+  if (catalogReturnStop(message)) return "抽查停了。浏览器没有回到游戏目录，后面的游戏还没点完。已经记下的结果还在。";
   return message;
 }
 
@@ -535,22 +656,26 @@ export function presentCheckResults(items: unknown, command: DiscoveryCommand) {
   const rows = normalizeResults(items);
   const filtered = rows.filter((row) => {
     if (command.status && row.catalogStatus !== command.status) return false;
-    if (command.result && row.result !== command.result) return false;
+    if (command.result === "NOT_PASSED" && row.result === "PASSED") return false;
+    if (command.result && command.result !== "NOT_PASSED" && row.result !== command.result) return false;
+    if (command.vendor && row.vendor !== command.vendor) return false;
     if (command.q) {
       const keyword = command.q.toLowerCase();
-      if (![row.name, row.gameKey, row.vendor].some((value) => value.toLowerCase().includes(keyword))) return false;
+      if (![row.name, row.gameKey].some((value) => value.toLowerCase().includes(keyword))) return false;
     }
     return true;
   });
   const chosen = command.scope === "all" ? rows : command.scope === "selected" ? rows.filter((row) => command.keys.includes(row.id)) : filtered;
   const pageItems = command.format ? chosen : chosen.slice((command.page - 1) * command.pageSize, command.page * command.pageSize);
   const text = command.format === "json" ? JSON.stringify(chosen) : command.format === "tsv" ? resultsToTsv(chosen) : "";
-  return { total: command.format ? chosen.length : filtered.length, items: pageItems, text, tally: tallyCheckResults(rows) };
+  const gameKeys = [...new Set(filtered.map((row) => row.gameKey).filter(Boolean))];
+  const vendors = [...new Set(rows.map((row) => row.vendor).filter(Boolean))].sort((left, right) => left.localeCompare(right));
+  return { total: command.format ? chosen.length : filtered.length, items: pageItems, text, gameKeys, vendors, tally: tallyCheckResults(rows) };
 }
 
 function resultsToTsv(rows: CheckResultRow[]) {
-  const header = ["游戏名称", "游戏 ID", "厂商", "检查前状态", "进入结果", "耗时", "页面/加载证据", "相关请求摘要", "失败原因", "检查时间"];
-  const lines = rows.map((row) => [row.name, row.gameKey, row.vendor, row.preStatus, row.resultLabel, row.durationMs ?? "", row.evidence, row.requestSummary, row.failureReason, row.checkedAt].map(cell).join("\t"));
+  const header = ["游戏名称", "游戏 ID", "厂商", "分类", "检查前状态", "进入结果", "结果说明", "耗时", "页面/加载证据", "相关请求摘要", "失败原因", "检查时间"];
+  const lines = rows.map((row) => [row.name, row.gameKey, row.vendor, row.category, row.preStatus, row.resultLabel, row.resultDetail, row.durationMs ?? "", row.evidence, row.requestSummary, row.failureReason, row.checkedAt].map(cell).join("\t"));
   return [header.join("\t"), ...lines].join("\n");
 }
 
@@ -568,13 +693,14 @@ function normalizeResults(value: unknown): CheckResultRow[] {
       durationMs: row.durationMs == null ? null : Number(row.durationMs),
       evidence: cell(row.evidence),
       screenshotPath: cell(row.screenshotPath),
+      launchStage: displayedLaunchStage(row),
     });
     const result = shown.result;
     const resultLabel = shown.resultLabel;
     const requests = Array.isArray(row.network) ? row.network.flatMap((note) => {
       if (!note || typeof note !== "object") return [];
       const request = note as { kind?: string; method?: string; path?: string; status?: number };
-      if (request.kind === "surface" || request.kind === "evidence") return [];
+      if (isAuxiliaryNetworkNote(request.kind)) return [];
       const requestPath = cell(request.path).split("?")[0];
       if (!requestPath || /token|cookie|password|otp/.test(requestPath)) return [];
       return [`${cell(request.method)} ${requestPath} ${Number(request.status || 0) || ""}`.trim()];
@@ -588,6 +714,7 @@ function normalizeResults(value: unknown): CheckResultRow[] {
       name: cell(row.name),
       gameKey: cell(row.gameKey),
       vendor: cell(row.vendor),
+      category: cell(row.category),
       catalogStatus: normalizeStatus(String(row.catalogStatus || "")),
       preStatus: statusText(normalizeStatus(String(row.catalogStatus || ""))),
       result,
@@ -597,6 +724,7 @@ function normalizeResults(value: unknown): CheckResultRow[] {
       stage: stage || (result === "PASSED" ? "界面已渲染" : ""),
       requestSummary: requests.join("；"),
       failureReason: shown.executed && result !== "PASSED" && result !== "CHECKING" ? cell([evidenceNote?.stage ? `失败阶段：${evidenceNote.stage}` : "", evidenceNote?.reason || row.skipReason || summary].filter(Boolean).join("。")) : "",
+      resultDetail: "",
       checkedAt: shown.executed ? cell(row.discoveredAt || row.createdAt) : "",
       hasScreenshot: Boolean(row.screenshotPath) && !String(row.screenshotPath).includes(".."),
     }];

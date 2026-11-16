@@ -1,4 +1,25 @@
+export const BROWSER_GRANT_HREF = "/automation/browser";
+export const BROWSER_GRANT_POLL_MS = 2000;
+export const BROWSER_GRANT_REFRESH_EVENT = "autotest-browser-grant-refresh";
 export const HEARTBEAT_FRESH_MS = 30_000;
+
+export function browserGrantLabel(input: { pollFailed?: boolean; grantStatus?: string; sessionGrant?: string; loginWaitTimedOut?: boolean }) {
+  if (input.pollFailed) return { code: "UNKNOWN", text: "状态未知/正在重连" };
+  const sessionGrant = input.sessionGrant || "";
+  const grantStatus = input.grantStatus || "";
+  const code = sessionGrant === "EXPIRED" || sessionGrant === "REVOKED" ? sessionGrant : grantStatus || (sessionGrant && sessionGrant !== "NONE" ? sessionGrant : "");
+  const text = input.loginWaitTimedOut ? "登录等待超时" : code === "AUTHORIZED" ? "已授权" : code === "PENDING" ? "待确认" : code === "EXPIRED" ? "授权时间已到" : code === "REVOKED" ? "已撤销" : "未授权";
+  return { code: code || "UNKNOWN", text };
+}
+
+export function browserConnectionLabel(input: { pollFailed?: boolean; connection?: string }) {
+  if (input.pollFailed) return { code: "UNKNOWN", text: "状态未知" };
+  if (input.connection === "owned") return { code: "CONNECTED", text: "已连接" };
+  if (input.connection === "reconnecting") return { code: "CHECKING", text: "正在重连" };
+  if (input.connection === "not-owner") return { code: "EXPIRED", text: "连不上" };
+  if (input.connection === "failed") return { code: "FAILED", text: "连接失败" };
+  return { code: "UNKNOWN", text: "未连接" };
+}
 export const IDLE_GRANT_MESSAGE = "授权时间已到。这一轮已经结束，浏览器仍打开。点「重新连接」后才能开始新的检查，不必重新登录。";
 
 export type ProcessState = "open" | "exited" | "unknown";

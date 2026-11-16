@@ -4,8 +4,8 @@ import path from "node:path";
 import { Prisma } from "@/generated/prisma/client";
 import { artifactDir } from "@/lib/config";
 import { ApiError } from "@/lib/errors";
-import { BUILTIN_PARSER, clampGameCount, classifySurfaceCard, countCards, GAME_CHECK_LIMITS, gameCheckLimits, listedCatalogStatus, parsePatrolOptions, RECOGNITION_RULE } from "@/lib/game-catalog";
-import { checkCountSummary, checkResultScope, formatCheckProgress, mergeCandidateResults, parseDiscoveryCommand, presentCheckResults, presentDiscovery, publicStopReason, reportHeadings, reportNextAction, tallyStoredResults, type CatalogTotals } from "@/lib/game-discovery-view";
+import { appendLaunchMeta, BUILTIN_PARSER, clampGameCount, classifySurfaceCard, countCards, GAME_CHECK_LIMITS, gameCheckLimits, gameCheckStallLimitMs, listedCatalogStatus, oneVendorSamplePlan, parsePatrolOptions, patrolRecheckKeys, RECOGNITION_RULE, resolveStoredPatrolMode, selectedGamePlan, validateSelectedSamplePlan, vendorCatalogCount, vendorSamplePlan, visibleStoredRequests } from "@/lib/game-catalog";
+import { checkCountSummary, checkResultScope, formatCheckProgress, historyReportPhase, interruptedCheckCanResume, mergeCandidateResults, parseDiscoveryCommand, presentCheckResults, presentDiscovery, publicStopReason, reportContinueAction, reportHeadings, reportNextAction, tallyStoredResults, type CatalogTotals } from "@/lib/game-discovery-view";
 import { redactText } from "@/lib/logger";
 import { observeGame } from "@/lib/observe-log";
 import { prisma, type AppUser } from "@/lib/prisma";
@@ -13,7 +13,8 @@ import { isLoopbackHost } from "@/lib/sandbox";
 import { assessLaunchTeaching, buildSampleCandidate, matchCandidate, publicLaunchRequests, type SampleCandidate } from "@/lib/game-criteria";
 import { describeTeachingPhase, observedRuleReady, ruleGapMessage, teachingCollection, type TeachingPhase, type TeachingRecordView } from "@/lib/game-rule-state";
 import { allocateSnapshotVersion, writeSnapshotMeta } from "@/lib/catalog-snapshot";
-import { catalogIntegrity, catalogSnapshotFile, loadGameCatalog, shelfScanRows, type ShelfScanRow } from "@/lib/game-list-sync";
+import { gameCategoryLabel } from "@/lib/game-category-label";
+import { catalogIntegrity, catalogSnapshotFile, categoryTargetFromPath, loadGameCatalog, shelfScanRows, type ShelfScanRow } from "@/lib/game-list-sync";
 import { isCasinoCatalogPath } from "@/runner/api-catalog";
 import { beginTeaching, closeStrayGamePages, finishTeaching, observeSampleGame, readGameCatalog, readPageSnapshot, releaseTeaching, runGameCheck, teachingStatus, type CatalogDiagnostics, type GameCheckDraft } from "@/runner/game-check-runner";
 import { captureTeachSnapshot } from "@/runner/teach-snapshot";
@@ -73,12 +74,19 @@ export async function gameCheckCatalog(user: AppUser, projectId = "") {
     where: { project: accessibleProjectWhere(user), ...(projectId ? { projectId } : {}) },
     orderBy: { createdAt: "desc" },
     take: 8,
-    select: { id: true, status: true, startPath: true, createdAt: true, environment: { select: { name: true } } },
+    select: { id: true, status: true, startPath: true, createdAt: true, finishedAt: true, catalog: true, environment: { select: { name: true } } },
   });
   return {
     projects: [...projects.values()],
     environments: items,
-    recent,
+    recent: recent.map((task) => ({
+      id: task.id,
+      status: task.status,
+      startPath: task.startPath,
+      createdAt: task.createdAt,
+      environment: task.environment,
+      reportPhase: historyReportPhase({ status: task.status, finishedAt: task.finishedAt, remaining: plannedGamesRemain(task.catalog) }),
+    })),
     source: SOURCE,
     limits: { maxGames: gameCheckLimits().maxGames, defaultGames: GAME_CHECK_LIMITS.defaultGames, batchSize: gameCheckLimits().batchSize, batchMs: gameCheckLimits().batchMs, concurrency: 1, maxDurationMs: gameCheckLimits().batchMs, gapMs: GAME_CHECK_LIMITS.sandboxGapMs },
   };
@@ -104,8 +112,172 @@ export function startGameOwnerLoop() {
   holder.__autotestGameOwner = slot;
 }
 
+const STALLED_CHECK_MESSAGE = "某一款页面没有在期限内响应，检查已停下。已记下的结果保留，其余游戏未继续。";
+
+function catalogRunId(catalog: unknown) {
+  if (!catalog || typeof catalog !== "object" || Array.isArray(catalog) || !("runId" in catalog)) return "";
+  return String((catalog as { runId?: unknown }).runId || "");
+}
+
+function catalogRecord(catalog: unknown) {
+  return catalog && typeof catalog === "object" && !Array.isArray(catalog) ? { ...(catalog as Record<string, unknown>) } : {};
+}
+
+async function releaseStalledTask(taskId: string) {
+  const task = await prisma.gameCheckTask.findFirst({
+    where: { id: taskId, status: "RUNNING", finishedAt: null },
+    select: { id: true, catalog: true, startedAt: true, updatedAt: true, grantId: true, startPath: true, environmentId: true },
+  }).catch(() => null);
+  if (!task) return false;
+  const limit = gameCheckStallLimitMs(readStoredPatrol(task.catalog).launchTimeoutMs);
+  const latest = await prisma.gameCheckItem.findFirst({
+    where: { taskId: task.id },
+    orderBy: { updatedAt: "desc" },
+    select: { updatedAt: true },
+  }).catch(() => null);
+  const beat = (latest?.updatedAt ?? task.startedAt ?? task.updatedAt).getTime();
+  if (Date.now() - beat < limit) return false;
+  return continuePastUnresponsivePage(task);
+}
+
+async function continuePastUnresponsivePage(task: { id: string; catalog: unknown; grantId: string; startPath: string; environmentId: string }) {
+  const catalog = catalogRecord(task.catalog);
+  const checkpoint = checkpointFrom(catalog);
+  const checked = new Set(checkpoint.checkedKeys);
+  const patrol = readStoredPatrol(catalog);
+  let source: Array<{ gameKey?: string; name?: string; vendor?: string; catalogStatus?: string; href?: string }> = patrol.samplePlan;
+  if ((patrol.mode === "selected" || patrol.mode === "one-vendor") && source.length === 0) {
+    const runId = randomUUID();
+    const stopped = await prisma.gameCheckTask.updateMany({
+      where: { id: task.id, status: "RUNNING", finishedAt: null },
+      data: {
+        status: "FAILED",
+        stopKind: "NONE",
+        finishedAt: new Date(),
+        errorMessage: patrol.mode === "one-vendor" ? "指定厂商抽查没有可执行的计划，已停止，没有改查其他厂商" : "指定游戏抽查没有可执行的计划，已停止，没有改查其他游戏",
+        catalog: { ...catalog, runId } as Prisma.InputJsonValue,
+      },
+    });
+    return stopped.count > 0;
+  }
+  if (patrol.mode !== "selected" && patrol.mode !== "one-vendor" && source.length === 0) source = candidateSnapshot(catalog);
+  if (patrol.mode !== "selected" && patrol.mode !== "one-vendor" && source.length === 0) {
+    const snapshotId = snapshotIdFrom(catalog);
+    if (snapshotId) {
+      try {
+        const file = await loadGameCatalog(catalogSnapshotFile(task.environmentId, snapshotId));
+        source = (file?.games || []).map((game) => ({ gameKey: game.gameId, name: game.name, vendor: game.providerCode, catalogStatus: "OPEN", href: game.entryPath }));
+      } catch {
+        source = [];
+      }
+    }
+  }
+  const queue = source.flatMap((item) => {
+    const status = String(item.catalogStatus || "UNKNOWN");
+    if (status !== "OPEN" && status !== "UNKNOWN") return [];
+    const gameKey = String(item.gameKey || "").slice(0, 80);
+    const name = String(item.name || gameKey).slice(0, 80);
+    if (!gameKey && !name) return [];
+    return [{ gameKey, name, vendor: String(item.vendor || "").slice(0, 80), href: String("href" in item ? item.href || "" : "").slice(0, 180), catalogStatus: status as "OPEN" | "UNKNOWN" }];
+  });
+  const live = liveSession(task.grantId);
+  let pageGameId = "";
+  try {
+    const url = live?.page && !live.page.isClosed() ? live.page.url() : "";
+    pageGameId = url.match(/\/game\/(\d+)/)?.[1] || "";
+  } catch {
+    pageGameId = "";
+  }
+  const onPage = pageGameId ? queue.find((item) => item.gameKey === pageGameId) : undefined;
+  const stuck = onPage || queue.find((item) => !checked.has(item.gameKey || item.name)) || (patrol.mode !== "selected" && patrol.mode !== "one-vendor" && pageGameId && !checked.has(pageGameId) ? { gameKey: pageGameId, name: pageGameId, vendor: "", href: "", catalogStatus: "UNKNOWN" as const } : undefined);
+  const stuckKey = stuck ? stuck.gameKey || stuck.name : "";
+  const remainingAfter = queue.filter((item) => {
+    const id = item.gameKey || item.name;
+    if (stuck && stuckKey && !checked.has(stuckKey) && id === stuckKey) return false;
+    return !checked.has(id);
+  }).length;
+  const selectedStop = patrol.mode === "selected" && remainingAfter === 0;
+  if (stuck && stuckKey && !checked.has(stuckKey)) {
+    await persistGameItem(task.id, {
+      name: stuck.name || stuckKey,
+      gameKey: stuck.gameKey,
+      vendor: stuck.vendor,
+      catalogStatus: stuck.catalogStatus,
+      statusText: "",
+      checkStatus: "FAILED",
+      durationMs: null,
+      summary: "加载超时",
+      skipReason: "",
+      stopKind: "NONE",
+      screenshotPath: "",
+      entryPath: stuck.href,
+      pageTitle: "",
+      evidence: patrol.mode === "selected"
+        ? (selectedStop ? "这一款页面没有在期限内响应，已记下。没有下一个指定游戏，抽查停止。" : "这一款页面没有在期限内响应，已记下。继续抽查下一个指定游戏。")
+        : "这一款页面没有在期限内响应，已记下。继续检查后面的游戏。",
+      network: [],
+    });
+    checked.add(stuckKey);
+  }
+  const remaining = queue.filter((item) => !checked.has(item.gameKey || item.name)).length;
+  const runId = randomUUID();
+  const nextCatalog = {
+    ...catalog,
+    runId,
+    checkedKeys: [...checked],
+    attemptedLaunches: checkpoint.attemptedLaunches + (stuck ? 1 : 0),
+    notice: patrol.mode === "selected"
+      ? (selectedStop
+        ? `${String(catalog.notice || "")} 指定游戏没有在期限内响应，没有下一个指定游戏，抽查停止。`.trim()
+        : `${String(catalog.notice || "")} 指定游戏里有一款没有在期限内响应，已记下，继续下一个指定游戏。`.trim())
+      : `${String(catalog.notice || "")} 有一款页面没有在期限内响应，已记下并继续后面的游戏。`.trim(),
+  } as Prisma.InputJsonValue;
+  if (selectedStop || (queue.length > 0 && remaining === 0)) {
+    const finished = await prisma.gameCheckTask.updateMany({
+      where: { id: task.id, status: "RUNNING", finishedAt: null },
+      data: {
+        status: "FAILED",
+        stopKind: "NONE",
+        finishedAt: new Date(),
+        errorMessage: selectedStop ? "指定游戏没有在期限内响应，没有下一个指定游戏，抽查已停止" : null,
+        catalog: nextCatalog,
+      },
+    });
+    return finished.count > 0;
+  }
+  const continued = await prisma.gameCheckTask.updateMany({
+    where: {
+      id: task.id,
+      OR: [
+        { status: "RUNNING", finishedAt: null },
+        { status: "NEEDS_HUMAN", errorMessage: STALLED_CHECK_MESSAGE },
+      ],
+    },
+    data: { status: "QUEUED", stopKind: "NONE", finishedAt: null, errorMessage: null, catalog: nextCatalog },
+  });
+  if (continued.count > 0 && live?.page && !live.page.isClosed()) {
+    try {
+      const target = new URL(task.startPath || "/casino", live.origin);
+      await live.page.goto(target.toString(), { waitUntil: "domcontentloaded", timeout: 8000 });
+    } catch {
+      /* 卡住的页面留给下一轮重新打开目录。 */
+    }
+  }
+  return continued.count > 0;
+}
+
 async function runOwnedQueuedChecks() {
   for (const grantId of ownedGrantIds()) {
+    const running = await prisma.gameCheckTask.findFirst({
+      where: { grantId, status: "RUNNING", finishedAt: null },
+      select: { id: true },
+    }).catch(() => null);
+    if (running) await releaseStalledTask(running.id).catch(() => undefined);
+    const stopped = await prisma.gameCheckTask.findFirst({
+      where: { grantId, status: "NEEDS_HUMAN", errorMessage: STALLED_CHECK_MESSAGE },
+      select: { id: true, catalog: true, grantId: true, startPath: true, environmentId: true },
+    }).catch(() => null);
+    if (stopped) await continuePastUnresponsivePage(stopped).catch(() => undefined);
     const task = await prisma.gameCheckTask.findFirst({
       where: { grantId, status: "QUEUED", finishedAt: null },
       select: { id: true },
@@ -114,9 +286,19 @@ async function runOwnedQueuedChecks() {
   }
 }
 
+async function runningGameCheckId(projectId: string, environmentId: string) {
+  const task = await prisma.gameCheckTask.findFirst({
+    where: { projectId, environmentId, finishedAt: null, status: { in: ["QUEUED", "RUNNING"] } },
+    orderBy: { createdAt: "desc" },
+    select: { id: true },
+  });
+  return task?.id || "";
+}
+
 export async function currentGameLogin(user: AppUser, projectId: string, environmentId: string) {
   if (!projectId || !environmentId) throw new ApiError(400, "请选择项目和环境");
   await requireProjectRole(user, projectId, "MEMBER");
+  const runningTaskId = await runningGameCheckId(projectId, environmentId);
   const grant = await prisma.loginGrant.findFirst({
     where: { userId: user.id, projectId, environmentId, status: { in: ["PENDING", "AUTHORIZED"] } },
     orderBy: { createdAt: "desc" },
@@ -131,9 +313,10 @@ export async function currentGameLogin(user: AppUser, projectId: string, environ
         item: null,
         preview: null,
         session: interpretBrowserSession({ now: Date.now(), grantStatus: "", expiresAt: null, localOwned: false, heartbeatAt: null, closedReason: "", pageAuth: "unknown", boundTaskId: "" }),
+        runningTaskId,
       };
     }
-    return { item: presentGrant(historical), session: await describeGrantSession(historical), preview: await publicStoredPreview(historical.preview) };
+    return { item: presentGrant(historical), session: await describeGrantSession(historical), preview: await publicStoredPreview(historical.preview), runningTaskId };
   }
   let current = grant;
   const clockPast = grant.status === "AUTHORIZED" && Boolean(grant.expiresAt && grant.expiresAt.getTime() <= Date.now());
@@ -144,7 +327,7 @@ export async function currentGameLogin(user: AppUser, projectId: string, environ
   }
   const session = await describeGrantSession(current);
   if (!(session.grant === "AUTHORIZED" && session.connection === "owned")) releaseTeaching(grant.id);
-  return { item: presentGrant(current), session, preview: await publicStoredPreview(current.preview) };
+  return { item: presentGrant(current), session, preview: await publicStoredPreview(current.preview), runningTaskId };
 }
 
 export function batchBlockedReason(input: { kind: string; host: string; confirmed: boolean; phase?: TeachingPhase; reason?: string }) {
@@ -311,7 +494,7 @@ export async function queryGameDiscovery(user: AppUser, input: unknown) {
   const view = presentDiscovery({ games: stored.games, requests: stored.requests, unclassified: stored.unclassified, confirmedKeys: stored.confirmedKeys, catalogTotals: stored.catalogTotals, command: parsed.command });
   if (parsed.command.scope === "selected" && view.items.length === 0) throw new ApiError(400, "没有匹配的选中行");
   if (parsed.command.format) return { format: parsed.command.format, count: view.items.length, text: view.text, summary: view.summary };
-  return { summary: view.summary, total: view.total, page: parsed.command.page, pageSize: parsed.command.pageSize, items: view.items, meta: stored.meta };
+  return { summary: view.summary, total: view.total, page: parsed.command.page, pageSize: parsed.command.pageSize, items: view.items, meta: stored.meta, ...("vendors" in view ? { vendors: view.vendors } : {}) };
 }
 
 export async function confirmUnknownGame(user: AppUser, input: unknown) {
@@ -449,19 +632,22 @@ async function snapshotGameRows(preview: Record<string, unknown>) {
   const environmentId = String(preview.environmentId || "");
   if (!snapshotId || !environmentId) return null;
   const cacheKey = `${environmentId}/${snapshotId}`;
-  const cached = snapshotRowCache.get(cacheKey);
+  const rowKey = `${cacheKey}/vendor-name`;
+  const cached = snapshotRowCache.get(rowKey);
   if (cached) return cached;
   try {
     const file = await loadGameCatalog(catalogSnapshotFile(environmentId, snapshotId));
     if (!file) return null;
     snapshotShelfCache.set(cacheKey, shelfScanRows(file.categories || []));
     if (file.games.length === 0) return null;
+    const providerNames = new Map((file.providers || []).map((item) => [item.providerCode, item.providerName]));
     const rows = file.games.map((game) => {
       const status = listedCatalogStatus(game);
       return {
         name: game.name,
         gameKey: game.gameId,
         vendor: game.providerCode,
+        vendorName: providerNames.get(game.providerCode) || "",
         statusText: status.statusText,
         catalogStatus: status.catalogStatus,
         foundVia: "接口清单",
@@ -469,7 +655,7 @@ async function snapshotGameRows(preview: Record<string, unknown>) {
         discoveredAt: game.firstSeenAt || "",
       };
     });
-    snapshotRowCache.set(cacheKey, rows);
+    snapshotRowCache.set(rowKey, rows);
     return rows;
   } catch {
     return null;
@@ -503,7 +689,7 @@ function discoveryPages(games: unknown, requests: unknown, unclassified: unknown
   const requestView = presentDiscovery({ games: separated.games, requests, unclassified: separated.unclassified, confirmedKeys, catalogTotals, command: requestsCommand.command });
   const otherView = presentDiscovery({ games: separated.games, requests, unclassified: separated.unclassified, confirmedKeys, catalogTotals, command: otherCommand.command });
   const gameTotal = catalogTotals && gameView.total < catalogTotals.discovered ? catalogTotals.discovered : gameView.total;
-  return { summary: { ...gameView.summary, unclassified: otherView.total }, games: { total: gameTotal, items: gameView.items }, requests: { total: requestView.total, items: requestView.items }, unclassified: { total: otherView.total, items: otherView.items } };
+  return { summary: { ...gameView.summary, unclassified: otherView.total }, games: { total: gameTotal, items: gameView.items }, requests: { total: requestView.total, items: requestView.items }, unclassified: { total: otherView.total, items: otherView.items }, vendors: "vendors" in gameView ? gameView.vendors : [] };
 }
 
 async function queryCheckResults(user: AppUser, taskId: string, command: Parameters<typeof presentCheckResults>[1]) {
@@ -514,11 +700,16 @@ async function queryCheckResults(user: AppUser, taskId: string, command: Paramet
   });
   if (!task) throw new ApiError(404, "游戏检查不存在");
   const scope = checkResultScope(task.catalog, await catalogCandidates(task));
-  const merged = mergeCandidateResults(scope.rows, task.items.map((item) => ({ ...item, discoveredAt: item.discoveredAt.toISOString() })));
+  const categories = await categoryByGame(task);
+  const merged = mergeCandidateResults(scope.rows, task.items.map((item) => ({ ...item, discoveredAt: item.discoveredAt.toISOString() }))).map((item) => {
+    if (!item || typeof item !== "object") return item;
+    const row = item as { gameKey?: unknown };
+    return { ...row, category: categories.get(String(row.gameKey || "")) || "" };
+  });
   const view = presentCheckResults(merged, command);
   if (command.scope === "selected" && view.items.length === 0) throw new ApiError(400, "没有匹配的选中行");
   if (command.format) return { format: command.format, count: view.items.length, text: view.text };
-  return { total: view.total, page: command.page, pageSize: command.pageSize, items: view.items, ruleLabel: command && task.ruleVersion ? `判据 v${task.ruleVersion}` : "未经验证" };
+  return { total: view.total, page: command.page, pageSize: command.pageSize, items: view.items, gameKeys: view.gameKeys, vendors: view.vendors, ruleLabel: command && task.ruleVersion ? `判据 v${task.ruleVersion}` : "未经验证" };
 }
 
 async function grantDiscovery(user: AppUser, grantId: string) {
@@ -650,6 +841,30 @@ async function catalogCandidates(task: { catalog: unknown; grantId: string }) {
   const grant = await prisma.loginGrant.findUnique({ where: { id: task.grantId }, select: { preview: true } });
   const preview = grant?.preview && typeof grant.preview === "object" ? grant.preview as { games?: unknown } : {};
   return Array.isArray(preview.games) ? preview.games : [];
+}
+
+async function categoryByGame(task: { environmentId: string; catalog: unknown; grantId: string }) {
+  const labels = new Map<string, string>();
+  let snapshotId = snapshotIdFrom(task.catalog);
+  if (!snapshotId) {
+    const grant = await prisma.loginGrant.findUnique({ where: { id: task.grantId }, select: { preview: true } });
+    snapshotId = snapshotIdFrom(grant?.preview);
+  }
+  if (!snapshotId) return labels;
+  let file = null;
+  try {
+    file = await loadGameCatalog(catalogSnapshotFile(task.environmentId, snapshotId));
+  } catch {
+    return labels;
+  }
+  if (!file) return labels;
+  const menu = new Map<string, string>();
+  for (const item of file.menu || []) {
+    const target = categoryTargetFromPath(item.path);
+    if (target?.kind === "category" && item.name) menu.set(target.slug, item.name);
+  }
+  for (const game of file.games) labels.set(game.gameId, gameCategoryLabel(game.foundInCategories || [], menu));
+  return labels;
 }
 
 function confirmedKeysFrom(value: unknown) {
@@ -792,6 +1007,12 @@ export async function discardTeachingRecord(user: AppUser, input: unknown) {
   if (record.discardedAt) return { record: presentTeachingRecord(record), notice: "这份草稿已经放弃，示教记录仍保留。" };
   const saved = await prisma.gameTeachingRecord.update({ where: { id: record.id }, data: { discardedAt: new Date(), outcome: record.outcome === "draft" ? "discarded" : record.outcome }, include: { user: { select: { name: true } } } });
   return { record: presentTeachingRecord(saved), notice: "已放弃这份草稿。示教记录仍可查看，规则没有自动确认。" };
+}
+
+export async function deleteTeachingRecord(user: AppUser, input: unknown) {
+  const record = await teachingRecordFor(user, recordIdFrom(input));
+  await prisma.gameTeachingRecord.delete({ where: { id: record.id } });
+  return { notice: "已删除这条示教记录。已确认的规则仍保留。" };
 }
 
 export async function editTeachingRecord(user: AppUser, input: unknown) {
@@ -994,15 +1215,34 @@ export async function confirmGameCriterion(user: AppUser, input: unknown) {
   return { ...saved, phase: "confirmed" as const, notice: "规则已确认" };
 }
 
+async function previouslyCheckedGameKeys(environmentId: string) {
+  const rows = await prisma.gameCheckItem.findMany({
+    where: {
+      gameKey: { not: "" },
+      checkStatus: { in: ["PASSED", "FAILED", "NEEDS_HUMAN"] },
+      task: { environmentId },
+    },
+    select: { gameKey: true, createdAt: true },
+    orderBy: { createdAt: "asc" },
+  });
+  const checkedAt = new Map<string, number>();
+  for (const row of rows) checkedAt.set(row.gameKey, row.createdAt.getTime());
+  return checkedAt;
+}
+
 export async function createGameCheck(user: AppUser, input: unknown) {
-  const body = input && typeof input === "object" ? input as { grantId?: string; maxGames?: number; startPath?: string; launchTimeoutSec?: number; recheckFailed?: boolean; skipPassed?: boolean; snapshotId?: string } : {};
+  const body = input && typeof input === "object" ? input as { grantId?: string; maxGames?: number; startPath?: string; launchTimeoutSec?: number; recheckFailed?: boolean; skipPassed?: boolean; snapshotId?: string; mode?: string; gameIds?: unknown; provider?: string } : {};
   const patrol = parsePatrolOptions(body);
+  if (patrol.mode === "invalid") throw new ApiError(400, "抽查模式无法识别");
+  if (patrol.mode === "selected" && patrol.gameIds.length === 0) throw new ApiError(400, "请至少选择一款游戏");
+  if (patrol.mode === "one-vendor" && !patrol.provider) throw new ApiError(400, "请选择厂商");
+  if (patrol.mode === "one-vendor" && !patrol.perVendor) throw new ApiError(400, "请填写这个厂商的抽查数量");
   const grant = await usableGrant(user, body.grantId || "");
   const gate = await assertRunnable(grant.environment.baseUrl, grant.environment.automationEnabled, grant.origin);
   const active = await prisma.gameCheckTask.count({ where: { environmentId: grant.environmentId, status: { in: ["QUEUED", "RUNNING"] } } });
   if (active > 0) throw new ApiError(409, "这个环境已有进行中的游戏检查");
   const requestedCount = body.maxGames;
-  const maxGames = patrol.perVendor ? gameCheckLimits().maxGames : requestedCount == null ? gameCheckLimits().maxGames : clampGameCount(requestedCount);
+  const maxGames = patrol.mode === "selected" ? Math.max(1, patrol.gameIds.length) : patrol.mode === "one-vendor" ? Math.max(1, patrol.perVendor || 1) : patrol.perVendor ? gameCheckLimits().maxGames : requestedCount == null ? gameCheckLimits().maxGames : clampGameCount(requestedCount);
   const policy = await gameCheckPolicyReason({ baseUrl: grant.environment.baseUrl, automationEnabled: grant.environment.automationEnabled, origin: grant.origin, maxGames, runningOthers: 0 });
   if (policy) throw new ApiError(400, policy);
   const startPath = cleanStartPath(input);
@@ -1013,9 +1253,33 @@ export async function createGameCheck(user: AppUser, input: unknown) {
   if (!preview || preview.startPath !== startPath) throw new ApiError(400, "请先预览当前目录页面，确认游戏清单后再开始");
   if (preview.viewKind === "failed" || preview.viewKind === "failed-old") throw new ApiError(400, "这次预览失败，请重新预览目录后再开始");
   const snapshotId = String(preview.snapshotId || "");
+  let selectedPlan: Array<{ gameKey: string; name: string; vendor: string; href: string; statusText: string; catalogStatus: string; catalogPath: string; gameCode?: string }> | null = null;
+  let vendorPlan: ReturnType<typeof vendorSamplePlan> | null = null;
+  let vendorCatalogTotal = 0;
+  let providerName = "";
+  if (patrol.mode === "selected") {
+    if (!snapshotId) throw new ApiError(400, "当前目录快照不存在，不能按指定游戏抽查");
+    const file = await loadGameCatalog(catalogSnapshotFile(grant.environmentId, snapshotId));
+    const built = selectedGamePlan(file?.games || [], patrol.gameIds, startPath);
+    if ("error" in built) throw new ApiError(400, built.error);
+    selectedPlan = built.plan;
+  } else if (patrol.mode === "one-vendor" && patrol.perVendor) {
+    if (!snapshotId) throw new ApiError(400, "当前目录快照不存在，不能按指定厂商抽查");
+    const file = await loadGameCatalog(catalogSnapshotFile(grant.environmentId, snapshotId));
+    vendorCatalogTotal = vendorCatalogCount(file?.games || [], patrol.provider);
+    providerName = (file?.providers || []).find((item) => item.providerCode === patrol.provider)?.providerName || patrol.provider;
+    const seen = await previouslyCheckedGameKeys(grant.environmentId);
+    const built = oneVendorSamplePlan(file?.games || [], startPath, patrol.provider, patrol.perVendor, new Set(seen.keys()), Math.random, (gameKey) => seen.get(gameKey) ?? 0);
+    if ("error" in built) throw new ApiError(400, built.error);
+    vendorPlan = built.plan;
+  } else if (patrol.perVendor && snapshotId) {
+    const file = await loadGameCatalog(catalogSnapshotFile(grant.environmentId, snapshotId));
+    const seen = await previouslyCheckedGameKeys(grant.environmentId);
+    vendorPlan = vendorSamplePlan(file?.games || [], startPath, patrol.perVendor, new Set(seen.keys()), Math.random, (gameKey) => seen.get(gameKey) ?? 0);
+  }
   if (preview.needsHuman) throw new ApiError(400, preview.notice || "目录页需要人工处理，不能开始检查");
   const integrity = previewIntegrity(grant.preview);
-  if (integrity && integrity.complete === false) throw new ApiError(400, integrity.label || "目录不完整，不能开始全量检查。");
+  if (patrol.mode === "vendor" && integrity && integrity.complete === false) throw new ApiError(400, integrity.label || "目录不完整，不能开始全量检查。");
   if (preview.discovered === 0) {
     throw new ApiError(400, `目录解析失败，未发现入口。${preview.diagnostics?.reason || preview.notice || "请确认页面和解析规则。"}`);
   }
@@ -1024,8 +1288,12 @@ export async function createGameCheck(user: AppUser, input: unknown) {
   const blocked = batchBlockedReason({ kind: gate.kind, host: new URL(gate.baseUrl).hostname, confirmed: observedRuleReady(criteria), phase: described.phase, reason: described.reason });
   if (blocked) throw new ApiError(400, blocked);
   const candidates = preview.counts.open + preview.counts.unknown;
-  if (candidates < 1) throw new ApiError(400, "没有待验证候选。维护中和关闭的游戏不会打开。");
-  const total = patrol.perVendor ? maxGames : requestedCount == null ? Math.min(maxGames, Math.max(1, candidates)) : maxGames;
+  if (patrol.mode === "selected") {
+    if (!selectedPlan?.length) throw new ApiError(400, "指定游戏抽查没有可执行的计划，已停止，没有改查其他游戏");
+  } else if (patrol.mode === "one-vendor") {
+    if (!vendorPlan?.length) throw new ApiError(400, "指定厂商没有可抽查的游戏");
+  } else if (candidates < 1) throw new ApiError(400, "没有待验证候选。维护中和关闭的游戏不会打开。");
+  const total = selectedPlan ? selectedPlan.length : vendorPlan?.length ? vendorPlan.length : patrol.perVendor ? maxGames : requestedCount == null ? Math.min(maxGames, Math.max(1, candidates)) : maxGames;
   const task = await prisma.gameCheckTask.create({
     data: {
       projectId: grant.projectId,
@@ -1061,11 +1329,15 @@ export async function createGameCheck(user: AppUser, input: unknown) {
         ruleConfirmed: Boolean(criteria),
         diagnostics: preview.diagnostics,
         integrity,
+        ...(selectedPlan ? { samplePlan: selectedPlan } : vendorPlan?.length ? { samplePlan: vendorPlan } : {}),
         patrol: {
+          mode: patrol.mode,
           ...(patrol.launchTimeoutMs ? { launchTimeoutMs: patrol.launchTimeoutMs } : {}),
           recheckFailed: patrol.recheckFailed,
           skipPassed: patrol.skipPassed,
-          ...(patrol.perVendor ? { perVendor: patrol.perVendor } : {}),
+          ...(patrol.mode === "vendor" && patrol.perVendor ? { perVendor: patrol.perVendor } : {}),
+          ...(patrol.mode === "one-vendor" && patrol.perVendor ? { perVendor: patrol.perVendor, provider: patrol.provider, providerName, vendorCatalogTotal } : {}),
+          ...(patrol.mode === "selected" ? { gameIds: patrol.gameIds } : {}),
         },
       } as Prisma.InputJsonValue,
     },
@@ -1087,37 +1359,89 @@ function aggregateBatchStatus(batchStatus: "PASSED" | "FAILED" | "CANCELLED" | "
   return batchStatus;
 }
 
+function plannedGamesRemain(catalog: unknown) {
+  const patrol = readStoredPatrol(catalog);
+  const checked = new Set(checkpointFrom(catalog).checkedKeys);
+  return patrol.samplePlan.some((item) => {
+    const id = item.gameKey || item.name;
+    if (!id || checked.has(id)) return false;
+    return item.catalogStatus === "OPEN" || item.catalogStatus === "UNKNOWN";
+  });
+}
+
 function checkpointFrom(catalog: unknown) {
-  const record = catalog && typeof catalog === "object" && !Array.isArray(catalog) ? catalog as { checkedKeys?: unknown; attemptedLaunches?: unknown } : {};
+  const record = catalog && typeof catalog === "object" && !Array.isArray(catalog) ? catalog as { checkedKeys?: unknown; attemptedLaunches?: unknown; attemptCounts?: unknown } : {};
   const checkedKeys = Array.isArray(record.checkedKeys) ? record.checkedKeys.map((item) => String(item || "").trim()).filter(Boolean).slice(0, gameCheckLimits().maxRecorded) : [];
   const attempted = Number(record.attemptedLaunches);
-  return { checkedKeys, attemptedLaunches: Number.isFinite(attempted) && attempted > 0 ? Math.floor(attempted) : 0 };
+  const attemptCounts: Record<string, number> = {};
+  if (record.attemptCounts && typeof record.attemptCounts === "object" && !Array.isArray(record.attemptCounts)) {
+    for (const [key, value] of Object.entries(record.attemptCounts)) {
+      const id = key.trim();
+      const count = Number(value);
+      if (!id || !Number.isFinite(count) || count <= 0) continue;
+      attemptCounts[id] = Math.min(100, Math.floor(count));
+    }
+  }
+  return { checkedKeys, attemptedLaunches: Number.isFinite(attempted) && attempted > 0 ? Math.floor(attempted) : 0, attemptCounts };
+}
+
+async function vendorTotalForTask(catalog: unknown, provider: string, stored: number) {
+  if (stored > 0) return stored;
+  const root = catalog && typeof catalog === "object" && !Array.isArray(catalog) ? catalog as { snapshotId?: unknown; environmentId?: unknown } : {};
+  const snapshotId = String(root.snapshotId || "");
+  const environmentId = String(root.environmentId || "");
+  if (!snapshotId || !environmentId || !provider) return 0;
+  const file = await loadGameCatalog(catalogSnapshotFile(environmentId, snapshotId)).catch(() => null);
+  return vendorCatalogCount(file?.games || [], provider);
 }
 
 function readStoredPatrol(catalog: unknown) {
-  const root = catalog && typeof catalog === "object" && !Array.isArray(catalog) ? catalog as { patrol?: { launchTimeoutMs?: unknown; recheckFailed?: unknown; skipPassed?: unknown; perVendor?: unknown }; samplePlan?: unknown } : {};
+  const root = catalog && typeof catalog === "object" && !Array.isArray(catalog) ? catalog as { patrol?: { launchTimeoutMs?: unknown; recheckFailed?: unknown; skipPassed?: unknown; perVendor?: unknown; mode?: unknown; gameIds?: unknown; provider?: unknown; providerName?: unknown; vendorCatalogTotal?: unknown }; samplePlan?: unknown; snapshotId?: unknown; environmentId?: unknown } : {};
   const timeout = Number(root.patrol?.launchTimeoutMs);
   const perVendor = Number(root.patrol?.perVendor);
+  const providerText = String(root.patrol?.provider || "").trim();
+  const resolved = resolveStoredPatrolMode(root.patrol, root.samplePlan);
+  const selected = resolved.mode === "selected" ? validateSelectedSamplePlan(root.samplePlan) : null;
+  const blocked = resolved.mode === "invalid" ? resolved.error : selected && !selected.ok ? selected.error : "";
+  const mode = resolved.mode === "selected" ? "selected" as const : resolved.mode === "one-vendor" ? "one-vendor" as const : "vendor" as const;
   return {
     launchTimeoutMs: Number.isFinite(timeout) && timeout >= 5_000 ? Math.min(120_000, Math.floor(timeout)) : undefined,
     recheckFailed: root.patrol?.recheckFailed === true,
     skipPassed: root.patrol?.skipPassed !== false,
-    perVendor: Number.isFinite(perVendor) && perVendor > 0 ? Math.min(100, Math.floor(perVendor)) : undefined,
-    samplePlan: readSamplePlan(root.samplePlan),
+    mode,
+    blocked,
+    provider: mode === "one-vendor" && /^[\w.-]{1,40}$/.test(providerText) ? providerText : "",
+    providerName: mode === "one-vendor" ? String(root.patrol?.providerName || providerText || "").slice(0, 80) : "",
+    vendorCatalogTotal: mode === "one-vendor" && Number.isFinite(Number(root.patrol?.vendorCatalogTotal)) ? Math.max(0, Math.floor(Number(root.patrol?.vendorCatalogTotal))) : 0,
+    perVendor: mode === "selected" || !Number.isFinite(perVendor) || perVendor <= 0 ? undefined : Math.min(100, Math.floor(perVendor)),
+    samplePlan: selected?.ok ? keepSelectedPlan(root.samplePlan as unknown[]) : resolved.mode === "vendor" || resolved.mode === "one-vendor" ? readSamplePlan(root.samplePlan) : [],
   };
+}
+
+function keepSelectedPlan(value: unknown[]) {
+  return value.map((item) => {
+    const row = item as { gameKey?: unknown; name?: unknown; vendor?: unknown; href?: unknown; statusText?: unknown; catalogStatus?: unknown; catalogPath?: unknown; gameCode?: unknown };
+    const gameKey = String(row.gameKey ?? "").trim().slice(0, 80);
+    const name = String(row.name || gameKey).slice(0, 80);
+    const status = String(row.catalogStatus || "UNKNOWN");
+    const catalogStatus: "OPEN" | "MAINTENANCE" | "CLOSED" | "UNKNOWN" = status === "OPEN" || status === "MAINTENANCE" || status === "CLOSED" ? status : "UNKNOWN";
+    const gameCode = String(row.gameCode || "").slice(0, 80);
+    return { gameKey, name, vendor: String(row.vendor || "").slice(0, 80), href: String(row.href || "").slice(0, 180), statusText: String(row.statusText || "").slice(0, 40), catalogStatus, catalogPath: String(row.catalogPath || "").slice(0, 180), ...(gameCode ? { gameCode } : {}) };
+  });
 }
 
 function readSamplePlan(value: unknown) {
   if (!Array.isArray(value)) return [];
   return value.flatMap((item) => {
     if (!item || typeof item !== "object") return [];
-    const row = item as { gameKey?: unknown; name?: unknown; vendor?: unknown; href?: unknown; statusText?: unknown; catalogStatus?: unknown; catalogPath?: unknown };
+    const row = item as { gameKey?: unknown; name?: unknown; vendor?: unknown; href?: unknown; statusText?: unknown; catalogStatus?: unknown; catalogPath?: unknown; gameCode?: unknown };
     const gameKey = String(row.gameKey || "").slice(0, 80);
     const name = String(row.name || "").slice(0, 80);
     if (!gameKey && !name) return [];
     const status = String(row.catalogStatus || "UNKNOWN");
     const catalogStatus: "OPEN" | "MAINTENANCE" | "CLOSED" | "UNKNOWN" = status === "OPEN" || status === "MAINTENANCE" || status === "CLOSED" ? status : "UNKNOWN";
-    return [{ gameKey, name, vendor: String(row.vendor || "").slice(0, 80), href: String(row.href || "").slice(0, 180), statusText: String(row.statusText || "").slice(0, 40), catalogStatus, catalogPath: String(row.catalogPath || "").slice(0, 180) }];
+    const gameCode = String(row.gameCode || "").slice(0, 80);
+    return [{ gameKey, name, vendor: String(row.vendor || "").slice(0, 80), href: String(row.href || "").slice(0, 180), statusText: String(row.statusText || "").slice(0, 40), catalogStatus, catalogPath: String(row.catalogPath || "").slice(0, 180), ...(gameCode ? { gameCode } : {}) }];
   }).slice(0, GAME_CHECK_LIMITS.maxRecorded);
 }
 
@@ -1139,7 +1463,7 @@ function itemWrite(taskId: string, item: GameCheckDraft) {
     entryPath: item.entryPath.slice(0, 180),
     pageTitle: redactText(item.pageTitle).slice(0, 120),
     evidence: redactText(item.evidence).slice(0, 500),
-    network: [...item.network, ...(item.surface ? [item.surface] : []), ...(item.evidenceDetail ? [item.evidenceDetail] : [])] as unknown as Prisma.InputJsonValue,
+    network: appendLaunchMeta([...item.network, ...(item.surface ? [item.surface] : []), ...(item.evidenceDetail ? [item.evidenceDetail] : [])], item.launchMeta ?? null) as unknown as Prisma.InputJsonValue,
   };
 }
 
@@ -1157,9 +1481,11 @@ export async function processGameCheck(taskId: string) {
     });
     return;
   }
+  const runId = randomUUID();
+  const claimedCatalog = { ...catalogRecord(task.catalog), runId };
   const claimed = await prisma.gameCheckTask.updateMany({
     where: { id: taskId, status: "QUEUED", finishedAt: null, cancelRequested: false },
-    data: { status: "RUNNING", ...(task.startedAt ? {} : { startedAt: new Date() }) },
+    data: { status: "RUNNING", catalog: claimedCatalog as Prisma.InputJsonValue, ...(task.startedAt ? {} : { startedAt: new Date() }) },
   });
   if (claimed.count === 0) return;
   await renewGrantActivity(task.grantId).catch(() => undefined);
@@ -1184,6 +1510,11 @@ export async function processGameCheck(taskId: string) {
     await finishOwnedTask(taskId, "NEEDS_HUMAN", "NONE", blocked);
     return;
   }
+  const patrol = readStoredPatrol(task.catalog);
+  if (patrol.blocked) {
+    await finishOwnedTask(taskId, "FAILED", "NONE", patrol.blocked);
+    return;
+  }
   const attached = await attachAuthorizedPage(task.grantId, task.grant.origin);
   if (!attached.page) {
     const view = await describeGrantSession(task.grant);
@@ -1199,9 +1530,8 @@ export async function processGameCheck(taskId: string) {
   const gapMs = gate.kind === "SANDBOX" ? Math.max(GAME_CHECK_LIMITS.sandboxGapMs, target?.minIntervalMs || 0) : Math.max(0, target?.minIntervalMs || 0);
   const catalogPath = await resolveCheckCatalogPath(task);
   const checkpoint = checkpointFrom(task.catalog);
-  const patrol = readStoredPatrol(task.catalog);
   const priorItems = await prisma.gameCheckItem.findMany({ where: { taskId }, select: { gameKey: true, name: true, checkStatus: true } });
-  const recheck = new Set(priorItems.filter((item) => (patrol.recheckFailed && item.checkStatus === "FAILED") || (!patrol.skipPassed && item.checkStatus === "PASSED")).map((item) => item.gameKey || item.name));
+  const recheck = new Set(patrolRecheckKeys(priorItems, patrol));
   const checkedKeys = checkpoint.checkedKeys.filter((key) => !recheck.has(key));
   try {
     const outcome = await runGameCheck({
@@ -1217,14 +1547,21 @@ export async function processGameCheck(taskId: string) {
       confirmedUnknownKeys: [],
       maxGames: task.maxGames,
       perVendor: patrol.perVendor,
+      selectionMode: patrol.mode,
       samplePlan: patrol.samplePlan,
       launchTimeoutMs: patrol.launchTimeoutMs,
       checkedKeys,
+      recheckKeys: [...recheck],
+      attemptCounts: checkpoint.attemptCounts,
       priorAttempts: checkpoint.attemptedLaunches,
       gapMs,
       taskId,
       catalogPath,
       shouldCancel: async () => Boolean((await prisma.gameCheckTask.findUnique({ where: { id: taskId }, select: { cancelRequested: true } }))?.cancelRequested),
+      stillOwner: async () => {
+        const current = await prisma.gameCheckTask.findUnique({ where: { id: taskId }, select: { status: true, catalog: true } });
+        return current?.status === "RUNNING" && catalogRunId(current.catalog) === runId;
+      },
       onItem: (item) => persistGameItem(taskId, item),
       grantExpired: async () => {
         const current = await prisma.loginGrant.findUnique({ where: { id: task.grantId }, select: { status: true, expiresAt: true, projectId: true, environmentId: true } });
@@ -1268,7 +1605,7 @@ export async function processGameCheck(taskId: string) {
           entryPath: item.entryPath.slice(0, 180),
           pageTitle: redactText(item.pageTitle).slice(0, 120),
           evidence: redactText(item.evidence).slice(0, 500),
-          network: [...item.network, ...(item.surface ? [item.surface] : []), ...(item.evidenceDetail ? [item.evidenceDetail] : [])] as unknown as Prisma.InputJsonValue,
+          network: itemWrite(taskId, item).network,
         })),
       });
     }
@@ -1281,8 +1618,9 @@ export async function processGameCheck(taskId: string) {
     const savedItems = resume ? [] : await prisma.gameCheckItem.findMany({ where: { taskId }, select: { checkStatus: true } });
     const status = held ? "NEEDS_HUMAN" : resume ? "QUEUED" : aggregateBatchStatus(outcome.status, outcome.stopKind, savedItems.map((item) => item.checkStatus));
     const storedPatrol = task.catalog && typeof task.catalog === "object" && !Array.isArray(task.catalog) && "patrol" in task.catalog ? (task.catalog as { patrol?: unknown }).patrol : undefined;
-    const stillOwned = await prisma.gameCheckTask.findUnique({ where: { id: taskId }, select: { cancelRequested: true, status: true } });
-    if (stillOwned?.cancelRequested) {
+    const stillOwned = await prisma.gameCheckTask.findUnique({ where: { id: taskId }, select: { cancelRequested: true, status: true, catalog: true } });
+    if (!stillOwned || stillOwned.status !== "RUNNING" || catalogRunId(stillOwned.catalog) !== runId) return;
+    if (stillOwned.cancelRequested) {
       await prisma.gameCheckTask.updateMany({
         where: { id: taskId, status: "RUNNING" },
         data: { status: "CANCELLED", stopKind: "CANCEL", finishedAt: new Date(), errorMessage: "用户停止了游戏检查" },
@@ -1313,6 +1651,7 @@ export async function processGameCheck(taskId: string) {
           demo: task.project.isSeed || gate.baseUrl.includes("127.0.0.1"),
           checkedKeys: outcome.checkedKeys,
           attemptedLaunches: outcome.attemptedLaunches,
+          ...(outcome.attemptCounts ? { attemptCounts: outcome.attemptCounts } : {}),
           remaining: outcome.remaining,
           patrol: storedPatrol,
           samplePlan: outcome.samplePlan || patrol.samplePlan,
@@ -1341,6 +1680,8 @@ export async function processGameCheck(taskId: string) {
       });
     }
   } catch (error) {
+    const current = await prisma.gameCheckTask.findUnique({ where: { id: taskId }, select: { status: true, catalog: true } });
+    if (current?.status !== "RUNNING" || catalogRunId(current.catalog) !== runId) return;
     await finishOwnedTask(taskId, "FAILED", "NONE", redactText(error instanceof Error ? error.message : "游戏检查失败").slice(0, 300));
     await noteBrowserStillOpen(task.grantId, "检查已停止，浏览器仍打开");
   } finally {
@@ -1395,7 +1736,43 @@ export async function confirmGameSurface(user: AppUser, taskId: string, input: u
   return { itemId: saved.id, evidence: saved.evidence, betExecuted: false as const };
 }
 
+async function sessionForTask(user: AppUser, task: { projectId: string; environmentId: string; grant: { id: string; status: string; expiresAt: Date | null; origin: string } }) {
+  const own = await describeGrantSession(task.grant);
+  if (own.grant === "AUTHORIZED" && own.connection === "owned") return own;
+  const current = await prisma.loginGrant.findFirst({
+    where: { userId: user.id, projectId: task.projectId, environmentId: task.environmentId, origin: task.grant.origin, status: "AUTHORIZED" },
+    orderBy: { createdAt: "desc" },
+  });
+  if (!current || current.id === task.grant.id) return own;
+  const live = await describeGrantSession(current);
+  return live.grant === "AUTHORIZED" && live.connection === "owned" ? live : own;
+}
+
+async function grantForResume(user: AppUser, task: { projectId: string; environmentId: string; grant: { id: string; status: string; origin: string } }) {
+  if (task.grant.status === "AUTHORIZED" && hasLiveLogin(task.grant.id)) return task.grant;
+  const current = await prisma.loginGrant.findFirst({
+    where: { userId: user.id, projectId: task.projectId, environmentId: task.environmentId, origin: task.grant.origin, status: "AUTHORIZED" },
+    orderBy: { createdAt: "desc" },
+  });
+  if (current && (hasLiveLogin(current.id) || current.id !== task.grant.id)) return current;
+  return task.grant.status === "AUTHORIZED" ? task.grant : null;
+}
+
+async function laterGameCheck(task: { id: string; projectId: string; environmentId: string; createdAt: Date }) {
+  const newer = await prisma.gameCheckTask.findFirst({
+    where: {
+      projectId: task.projectId,
+      environmentId: task.environmentId,
+      id: { not: task.id },
+      createdAt: { gt: task.createdAt },
+    },
+    select: { id: true },
+  });
+  return Boolean(newer);
+}
+
 export async function getGameCheck(user: AppUser, taskId: string) {
+  await releaseStalledTask(taskId).catch(() => undefined);
   const task = await prisma.gameCheckTask.findFirst({
     where: { id: taskId, project: accessibleProjectWhere(user) },
     include: { ...taskInclude(), items: { orderBy: { createdAt: "asc" } } },
@@ -1408,9 +1785,21 @@ export async function getGameCheck(user: AppUser, taskId: string) {
   const tally = tallyStoredResults(merged);
   const discovered = Math.max(Number(catalog.discovered || 0), Number(catalog.integrity?.unique || 0), tally.total);
   const planTotal = patrol.samplePlan.length > 0 ? patrol.samplePlan.length : tally.total;
-  const counts = checkCountSummary({ catalogTotal: Math.max(discovered, planTotal), planTotal, checked: tally.checked });
+  const vendorTotal = patrol.mode === "one-vendor" ? await vendorTotalForTask(task.catalog, patrol.provider, patrol.vendorCatalogTotal) : 0;
+  const counts = checkCountSummary({ catalogTotal: vendorTotal > 0 ? vendorTotal : Math.max(discovered, planTotal), planTotal, checked: tally.checked });
   const headings = reportHeadings({ status: task.status, discovered, attempted: tally.checked, skipped: tally.skipped, resultKind: task.resultKind, errorMessage: task.errorMessage || "", catalogComplete: catalog.integrity ? catalog.integrity.complete !== false : null });
-  const nextAction = reportNextAction({ check: headings.check, catalog: headings.catalog, errorMessage: task.errorMessage || "", missingPages: catalog.integrity?.missingPages, ruleVersion: task.ruleVersion });
+  const session = await sessionForTask(user, task);
+  const remaining = plannedGamesRemain(task.catalog);
+  const phase = historyReportPhase({ status: task.status, finishedAt: task.finishedAt, remaining });
+  const later = await laterGameCheck(task);
+  const canContinue = interruptedCheckCanResume({ phase, remaining, hasNewerTask: later });
+  const authReady = session.grant === "AUTHORIZED" && session.connection === "owned";
+  const nextAction = reportContinueAction({
+    canContinue,
+    unchecked: counts.unchecked,
+    authReady,
+    nextAction: reportNextAction({ check: headings.check, catalog: headings.catalog, errorMessage: task.errorMessage || "", missingPages: catalog.integrity?.missingPages, ruleVersion: task.ruleVersion, grant: session.grant, connection: session.connection, unchecked: counts.unchecked }),
+  });
   return {
     item: {
       ...presentTask(task),
@@ -1423,10 +1812,15 @@ export async function getGameCheck(user: AppUser, taskId: string) {
       tally,
       tallyBasis: scope.basis,
       perVendor: patrol.perVendor ?? null,
+      providerCode: patrol.provider || "",
+      providerName: patrol.providerName || patrol.provider || "",
+      selectionMode: patrol.mode,
       nextAction,
-      session: await describeGrantSession(task.grant),
-      paused: !task.finishedAt && task.status === "NEEDS_HUMAN",
-      patrol: { total: tally.total, checked: tally.checked, passed: tally.passed, failed: tally.failed + tally.left + tally.timeout, needsHuman: tally.needsHuman, unchecked: tally.unchecked },
+      session,
+      reportPhase: phase,
+      canContinue,
+      paused: canContinue,
+      patrol: { total: tally.total, checked: tally.checked, passed: tally.passed, failed: tally.failed + tally.left + tally.timeout + tally.loading, needsHuman: tally.needsHuman, unchecked: tally.unchecked },
     },
   };
 }
@@ -1438,17 +1832,22 @@ export async function resumeGameCheck(user: AppUser, taskId: string) {
   });
   if (!task) throw new ApiError(404, "游戏检查不存在");
   await requireProjectRole(user, task.projectId, "MEMBER");
-  if (task.finishedAt) throw new ApiError(400, "任务已结束，不能继续");
-  if (task.status !== "NEEDS_HUMAN" && task.status !== "QUEUED") throw new ApiError(400, "当前任务不在暂停状态");
-  if (task.grant.status !== "AUTHORIZED") throw new ApiError(400, "请先重新授权，再继续巡检。不会新建浏览器。");
-  const attached = await attachAuthorizedPage(task.grantId, task.grant.origin);
+  const later = await laterGameCheck(task);
+  if (later) throw new ApiError(400, "已经开始了新的抽查，这次中断不能继续");
+  const remaining = plannedGamesRemain(task.catalog);
+  const phase = historyReportPhase({ status: task.status, finishedAt: task.finishedAt, remaining });
+  const openPause = !task.finishedAt && (task.status === "NEEDS_HUMAN" || task.status === "QUEUED");
+  if (!interruptedCheckCanResume({ phase, remaining, hasNewerTask: false }) && !openPause) throw new ApiError(400, "这次抽查不能继续");
+  const grant = await grantForResume(user, task);
+  if (!grant) throw new ApiError(400, "请先重新授权，再继续巡检。不会新建浏览器。");
+  const attached = await attachAuthorizedPage(grant.id, grant.origin);
   if (!attached.page) {
     throw new ApiError(400, "授权浏览器不在线，巡检保持暂停，没有新建浏览器。");
   }
   await attached.release();
   await prisma.gameCheckTask.update({
     where: { id: task.id },
-    data: { status: "QUEUED", stopKind: "NONE", errorMessage: null, finishedAt: null },
+    data: { status: "QUEUED", stopKind: "NONE", errorMessage: null, finishedAt: null, grantId: grant.id },
   });
   return { item: { id: task.id, status: "QUEUED" as const } };
 }
@@ -1997,12 +2396,7 @@ function presentItem(item: {
     pageTitle: item.pageTitle,
     evidence: item.evidence,
     evidenceDetail: evidenceDetailFrom(item.network),
-    network: Array.isArray(item.network) ? item.network.flatMap((note) => {
-      if (!note || typeof note !== "object") return [];
-      const row = note as { kind?: string; method?: string; path?: string; status?: number; durationMs?: number };
-      if (row.kind === "surface" || row.kind === "evidence" || !row.path) return [];
-      return [{ method: String(row.method || ""), path: String(row.path).slice(0, 180), status: Number(row.status || 0), durationMs: Number(row.durationMs || 0) }];
-    }) : [],
+    network: visibleStoredRequests(item.network),
     discoveredAt: item.discoveredAt,
   };
 }
