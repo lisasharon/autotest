@@ -121,25 +121,6 @@ export default function SportsBetPage() {
     >
       <div className="space-y-4">
         {error ? <Alert>{error}</Alert> : null}
-        <FoldBlock title="这次人工走通的记录">
-          <p className="mt-2 text-sm text-slate-600">
-            {SPORTS_BET_SAMPLE.when}，{SPORTS_BET_SAMPLE.league}，{SPORTS_BET_SAMPLE.match}，{SPORTS_BET_SAMPLE.kickoff}。{SPORTS_BET_SAMPLE.market} {SPORTS_BET_SAMPLE.pick} {SPORTS_BET_SAMPLE.oddsShown}（注单里显示 {SPORTS_BET_SAMPLE.decimalOdds}）。先输入 {SPORTS_BET_SAMPLE.typedStake}，提示「{SPORTS_BET_SAMPLE.minimumNotice}」，点更新投注金额后提交 {SPORTS_BET_SAMPLE.placedStake}，预计返还 {SPORTS_BET_SAMPLE.expectedReturn}。注单号 {SPORTS_BET_SAMPLE.ticketNo}，{SPORTS_BET_SAMPLE.status}。完成后在「我的注单 / {SPORTS_BET_SAMPLE.myBetsTab}」对上同一单。
-          </p>
-        </FoldBlock>
-        <FoldBlock title="操作步骤">
-          <ol className="mt-3 space-y-3">
-            {SPORTS_BET_STEPS.map((step, index) => {
-              const note = run?.steps.find((item) => item.id === step.id);
-              return (
-                <li key={step.id} className="text-sm">
-                  <div className="font-medium">{index + 1}. {step.label}</div>
-                  <p className="mt-1 text-slate-600">{step.detail}</p>
-                  {note ? <p className={`mt-1 ${note.ok ? "text-emerald-700" : "text-red-700"}`}>{note.ok ? "通过" : "未通过"}：{note.note}</p> : null}
-                </li>
-              );
-            })}
-          </ol>
-        </FoldBlock>
         <section className="rounded-xl border border-[#e4e8f2] bg-white p-4">
           <div className="grid gap-3 md:grid-cols-2">
             <Field label="项目">
@@ -161,14 +142,33 @@ export default function SportsBetPage() {
           {environment && !environment.runnable ? <p className="mt-2 text-sm text-red-700">{environment.reason}</p> : null}
           <div className="mt-4">
             <Button type="button" disabled={pending || !environment?.runnable} onClick={() => void start()}>
-              {pending ? "正在走注单…" : "开始体育投注测试"}
+              {pending ? "正在走注单…" : "单关投注测试"}
             </Button>
           </div>
         </section>
+        <FoldBlock title="人工记录">
+          <p className="mt-2 text-sm text-slate-600">
+            {SPORTS_BET_SAMPLE.when}，{SPORTS_BET_SAMPLE.league}，{SPORTS_BET_SAMPLE.match}，{SPORTS_BET_SAMPLE.kickoff}。{SPORTS_BET_SAMPLE.market} {SPORTS_BET_SAMPLE.pick} {SPORTS_BET_SAMPLE.oddsShown}（注单里显示 {SPORTS_BET_SAMPLE.decimalOdds}）。先输入 {SPORTS_BET_SAMPLE.typedStake}，提示「{SPORTS_BET_SAMPLE.minimumNotice}」，点更新投注金额后提交 {SPORTS_BET_SAMPLE.placedStake}，预计返还 {SPORTS_BET_SAMPLE.expectedReturn}。注单号 {SPORTS_BET_SAMPLE.ticketNo}，{SPORTS_BET_SAMPLE.status}。完成后在「我的注单 / {SPORTS_BET_SAMPLE.myBetsTab}」对上同一单。
+          </p>
+        </FoldBlock>
+        <FoldBlock title="操作步骤">
+          <ol className="mt-3 space-y-3">
+            {SPORTS_BET_STEPS.map((step, index) => {
+              const note = run?.steps.find((item) => item.id === step.id);
+              return (
+                <li key={step.id} className="text-sm">
+                  <div className="font-medium">{index + 1}. {step.label}</div>
+                  <p className="mt-1 text-slate-600">{step.detail}</p>
+                  {note ? <p className={`mt-1 ${note.ok ? "text-emerald-700" : "text-red-700"}`}>{note.ok ? "通过" : "未通过"}：{note.note}</p> : null}
+                </li>
+              );
+            })}
+          </ol>
+        </FoldBlock>
         {run ? (
           <section className="rounded-xl border border-[#e4e8f2] bg-white p-4">
             <div className="flex items-center gap-2">
-              <h2 className="text-sm font-semibold">这次结果</h2>
+              <h2 className="text-sm font-semibold">结果</h2>
               <Badge value={run.status}>{gameTaskStatusLabel[run.status as keyof typeof gameTaskStatusLabel] || run.status}</Badge>
             </div>
             {run.status === "PASSED" && run.ticketNo ? (
