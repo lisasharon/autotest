@@ -99,7 +99,7 @@ export type SurfaceCard = RawGameCard & { kind: SurfaceKind };
 
 export type GameCard = RawGameCard & { catalogStatus: CatalogStatus; gameCode?: string };
 
-export type PatrolSelection = "vendor" | "selected";
+export type PatrolSelection = "vendor" | "one-vendor" | "selected";
 
 export const SELECTED_RECHECK_LIMIT = 1;
 
@@ -118,18 +118,21 @@ export function uniqueGameIds(value: unknown) {
 }
 
 export function parsePatrolOptions(input: unknown) {
-  const body = input && typeof input === "object" ? input as { launchTimeoutSec?: unknown; recheckFailed?: unknown; skipPassed?: unknown; perVendor?: unknown; mode?: unknown; gameIds?: unknown } : {};
+  const body = input && typeof input === "object" ? input as { launchTimeoutSec?: unknown; recheckFailed?: unknown; skipPassed?: unknown; perVendor?: unknown; mode?: unknown; gameIds?: unknown; provider?: unknown } : {};
   const seconds = Number(body.launchTimeoutSec);
   const launchTimeoutMs = Number.isFinite(seconds) && seconds > 0 ? Math.min(120, Math.max(5, Math.floor(seconds))) * 1000 : undefined;
   const rawMode = body.mode;
-  const mode: PatrolSelection | "invalid" = rawMode === "selected" ? "selected" : rawMode === "vendor" || rawMode == null || rawMode === "" ? "vendor" : "invalid";
+  const mode: PatrolSelection | "invalid" = rawMode === "selected" ? "selected" : rawMode === "one-vendor" ? "one-vendor" : rawMode === "vendor" || rawMode == null || rawMode === "" ? "vendor" : "invalid";
   const rawVendor = Number(body.perVendor);
   const perVendor = mode === "selected" || mode === "invalid" || !Number.isFinite(rawVendor) || rawVendor <= 0 ? undefined : Math.min(100, Math.max(1, Math.floor(rawVendor)));
+  const providerText = String(body.provider || "").trim();
+  const provider = mode === "one-vendor" && /^[\w.-]{1,40}$/.test(providerText) ? providerText : "";
   return {
     launchTimeoutMs,
     recheckFailed: body.recheckFailed === true,
     skipPassed: body.skipPassed !== false,
     perVendor,
+    provider,
     mode,
     gameIds: mode === "selected" ? uniqueGameIds(body.gameIds) : [],
   };
@@ -175,6 +178,10 @@ export function choosePatrolQueue<T>(input: {
     if (input.storedPlan.length === 0) return { queue: [] as T[], usedRandom: false, limited: true, error: input.error || "指定游戏抽查没有可执行的计划，已停止，没有改查其他游戏" };
     return { queue: input.storedPlan, usedRandom: false, limited: true };
   }
+  if (input.mode === "one-vendor") {
+    if (input.storedPlan.length === 0) return { queue: [] as T[], usedRandom: false, limited: true, error: input.error || "指定厂商抽查没有可执行的计划，已停止，没有改查其他厂商" };
+    return { queue: input.storedPlan, usedRandom: false, limited: true };
+  }
   if (input.perVendor) {
     if (input.storedPlan.length > 0) return { queue: input.storedPlan, usedRandom: false, limited: true };
     return { queue: input.buildRandom(), usedRandom: true, limited: true };
@@ -182,9 +189,10 @@ export function choosePatrolQueue<T>(input: {
   return { queue: input.allCards, usedRandom: false, limited: false };
 }
 
-export function resolveStoredPatrolMode(patrol: { mode?: unknown; perVendor?: unknown; gameIds?: unknown } | undefined, samplePlan: unknown) {
+export function resolveStoredPatrolMode(patrol: { mode?: unknown; perVendor?: unknown; gameIds?: unknown; provider?: unknown } | undefined, samplePlan: unknown) {
   const mode = patrol?.mode;
   if (mode === "selected") return { mode: "selected" as const };
+  if (mode === "one-vendor") return { mode: "one-vendor" as const };
   if (mode === "vendor") return { mode: "vendor" as const };
   if (mode !== undefined && mode !== null && mode !== "") return { mode: "invalid" as const, error: `抽查模式无法识别：${String(mode).slice(0, 40)}。已停止，没有改查整个目录或随机游戏` };
   const gameIds = Array.isArray(patrol?.gameIds) ? patrol.gameIds.filter((item) => String(item ?? "").trim()) : [];
@@ -270,7 +278,7 @@ function shuffleCards<T>(cards: T[], random: () => number) {
   return copy;
 }
 
-export function sampleCardsPerVendor<T extends { vendor: string }>(cards: T[], perVendor: number, random: () => number = Math.random, seen?: (card: T) => boolean) {
+export function sampleCardsPerVendor<T extends { vendor: string }>(cards: T[], perVendor: number, random: () => number = Math.random, seen?: (card: T) => boolean, checkedAt?: (card: T) => number) {
   const count = Math.max(1, Math.min(100, Math.floor(perVendor)));
   const groups = new Map<string, T[]>();
   for (const card of cards) {
@@ -283,23 +291,40 @@ export function sampleCardsPerVendor<T extends { vendor: string }>(cards: T[], p
   for (const list of groups.values()) {
     const fresh = seen ? list.filter((card) => !seen(card)) : list;
     const checked = seen ? list.filter((card) => seen(card)) : [];
-    const ordered = [...shuffleCards(fresh, random), ...shuffleCards(checked, random)];
+    const reused = checkedAt ? [...checked].sort((left, right) => checkedAt(left) - checkedAt(right)) : shuffleCards(checked, random);
+    const ordered = [...shuffleCards(fresh, random), ...reused];
     selected.push(...ordered.slice(0, Math.min(count, ordered.length)));
   }
   return selected;
 }
 
-export function vendorSamplePlan<T extends { gameId: string; gameCode?: string; name: string; providerCode: string; entryPath: string; foundInCategories?: string[]; status?: string; providerStatus?: string; maintenanceVisible?: boolean }>(games: T[], startPath: string, perVendor: number, seenKeys: ReadonlySet<string> = new Set(), random: () => number = Math.random) {
+export function vendorCatalogCount<T extends { providerCode: string }>(games: T[], provider: string) {
+  const code = provider.trim();
+  if (!code) return 0;
+  return games.filter((game) => game.providerCode === code).length;
+}
+
+export function vendorSamplePlan<T extends { gameId: string; gameCode?: string; name: string; providerCode: string; entryPath: string; foundInCategories?: string[]; status?: string; providerStatus?: string; maintenanceVisible?: boolean }>(games: T[], startPath: string, perVendor: number, seenKeys: ReadonlySet<string> = new Set(), random: () => number = Math.random, checkedAt?: (gameKey: string) => number) {
   const byId = new Map<string, GameCard>();
   for (const game of games) {
     const card = cardFromCatalogGame(game);
     if (!card.gameKey || byId.has(card.gameKey) || !canLaunchGame(card.catalogStatus)) continue;
     byId.set(card.gameKey, card);
   }
-  return sampleCardsPerVendor([...byId.values()], perVendor, random, (card) => seenKeys.has(card.gameKey)).map((card) => {
+  return sampleCardsPerVendor([...byId.values()], perVendor, random, (card) => seenKeys.has(card.gameKey), checkedAt ? (card) => checkedAt(card.gameKey) : undefined).map((card) => {
     const shelf = providerShelfPath(card.vendor, startPath);
     return { ...card, catalogPath: shelf && shelf !== startPath ? shelf : startPath };
   });
+}
+
+export function oneVendorSamplePlan<T extends { gameId: string; gameCode?: string; name: string; providerCode: string; entryPath: string; foundInCategories?: string[]; status?: string; providerStatus?: string; maintenanceVisible?: boolean }>(games: T[], startPath: string, provider: string, count: number, seenKeys: ReadonlySet<string> = new Set(), random: () => number = Math.random, checkedAt?: (gameKey: string) => number): { plan: ReturnType<typeof vendorSamplePlan<T>> } | { error: string } {
+  const code = provider.trim();
+  if (!/^[\w.-]{1,40}$/.test(code)) return { error: "请选择厂商" };
+  const matched = games.filter((game) => game.providerCode === code);
+  if (matched.length === 0) return { error: `当前目录里没有厂商 ${code}` };
+  const plan = vendorSamplePlan(matched, startPath, count, seenKeys, random, checkedAt);
+  if (plan.length === 0) return { error: `厂商 ${code} 没有可打开的游戏` };
+  return { plan };
 }
 
 export function clampGameCount(value: unknown) {
@@ -673,6 +698,13 @@ export type LaunchObservation = {
 
 const LAUNCH_ERROR = /游戏打开失败|无法打开|加载失败|打开失败|页面不存在|访问出错/;
 
+/** 启动页上的 Loading / 加载中。加载失败文案不走这里。 */
+export function stillLoadingExcerpt(text: string) {
+  if (/加载失败|加载游戏时出错|无法打开|打开失败/.test(text)) return "";
+  const match = text.match(/\bloading\.{1,3}|加载中|正在加载/i);
+  return match ? match[0].slice(0, 40) : "";
+}
+
 /** 游戏 iframe 或游戏页上的加载失败文案。再试一次、返回大厅单独出现不算。 */
 export const GAME_LOAD_FAILURE_SOURCE = "加载游戏时出错|请稍后再试或(?:试)?玩其他游戏";
 
@@ -686,10 +718,12 @@ export function assessLaunchSignals(input: LaunchObservation) {
   const visible = `${input.text} ${input.title}`;
   const loadFailure = gameLoadFailureExcerpt(visible);
   const explicit = Boolean(loadFailure) || LAUNCH_ERROR.test(visible);
-  const bodyReady = input.visibleSurface && input.meaningfulPaint && !input.flatPlaceholder && !input.brokenMedia && !explicit;
+  const loading = stillLoadingExcerpt(visible);
+  const bodyReady = input.visibleSurface && input.meaningfulPaint && !input.flatPlaceholder && !input.brokenMedia && !explicit && !loading;
   if (bodyReady) return { verdict: "passed" as const, basis: "游戏主体已渲染：可见画面有实际内容，且不是空白、占位或损坏图标。地址、标题或外层容器不能单独算成功。" };
   if (loadFailure) return { verdict: "failed" as const, basis: "游戏画面显示加载失败" };
   if (explicit) return { verdict: "failed" as const, basis: "页面出现打开失败或错误提示，且没有游戏主体已就绪的证据" };
+  if (loading) return { verdict: "pending" as const, basis: `画面仍显示${loading}，不能记为进入成功` };
   if (input.brokenMedia && (input.flatPlaceholder || !input.meaningfulPaint)) {
     return { verdict: "pending" as const, basis: "页面仍是空白或灰色占位，并看到损坏图片。期限前继续观察，不因单一颜色或选择器直接判失败。" };
   }

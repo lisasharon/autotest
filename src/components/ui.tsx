@@ -75,7 +75,9 @@ export function Select({
   name,
   required,
   onChange,
-}: React.SelectHTMLAttributes<HTMLSelectElement>) {
+  fitOptions = false,
+  menuHeightRatio,
+}: React.SelectHTMLAttributes<HTMLSelectElement> & { fitOptions?: boolean; menuHeightRatio?: number }) {
   const options = readOptions(children);
   const [open, setOpen] = useState(false);
   const [inner, setInner] = useState(String(defaultValue ?? ""));
@@ -84,19 +86,46 @@ export function Select({
   const rootRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLUListElement>(null);
   const [box, setBox] = useState({ top: 0, left: 0, width: 0, maxHeight: 240 });
+  const [fitWidth, setFitWidth] = useState<number | null>(null);
   const listId = useId();
-  const stretch = !className.includes("w-auto");
+  const stretch = !fitOptions && !className.includes("w-auto");
+  const labelsKey = options.map((item) => item.label).join("\n");
 
   function place() {
     const rect = rootRef.current?.getBoundingClientRect();
     if (!rect) return;
+    const dialog = rootRef.current?.closest("[role='dialog']");
+    const bounds = dialog?.getBoundingClientRect();
+    const limitBottom = bounds ? bounds.bottom : window.innerHeight;
+    const limitHeight = bounds ? bounds.height : window.innerHeight;
+    let maxHeight = Math.max(160, limitBottom - rect.bottom - 12);
+    if (menuHeightRatio && menuHeightRatio > 0) {
+      const ratioHeight = limitHeight * menuHeightRatio;
+      const inside = Math.max(96, limitBottom - rect.bottom - 12);
+      maxHeight = Math.min(ratioHeight, inside);
+    }
     setBox({
       top: rect.bottom + 4,
       left: rect.left,
       width: rect.width,
-      maxHeight: Math.max(160, window.innerHeight - rect.bottom - 12),
+      maxHeight,
     });
   }
+
+  useLayoutEffect(() => {
+    if (!fitOptions || !rootRef.current) return;
+    const probe = document.createElement("span");
+    probe.className = "px-3 text-sm";
+    probe.style.cssText = "position:absolute;visibility:hidden;white-space:nowrap;pointer-events:none;";
+    rootRef.current.appendChild(probe);
+    let max = 0;
+    for (const option of options) {
+      probe.textContent = option.label || "请选择";
+      max = Math.max(max, probe.offsetWidth);
+    }
+    probe.remove();
+    setFitWidth(Math.ceil(max + 28));
+  }, [fitOptions, labelsKey]);
 
   useLayoutEffect(() => {
     if (!open) return;
@@ -128,7 +157,7 @@ export function Select({
   }
 
   return (
-    <div ref={rootRef} className={`relative ${stretch ? "w-full" : "inline-block min-w-40"} ${className}`}>
+    <div ref={rootRef} style={fitWidth ? { width: fitWidth } : undefined} className={`relative ${fitOptions ? "inline-block" : stretch ? "w-full" : "inline-block min-w-40"} ${className}`}>
       {name ? <input type="hidden" name={name} value={current} /> : null}
       <button
         type="button"
@@ -301,6 +330,7 @@ export function Badge({ value, children }: { value: string; children: React.Reac
       P1: "bg-orange-100 text-orange-900",
       CANCELLED: "bg-stone-200 text-stone-500",
       TIMEOUT: "bg-amber-100 text-amber-900",
+      INTERRUPTED: "bg-amber-100 text-amber-900",
       AUTHORIZED: "bg-emerald-100 text-emerald-900",
       CONNECTED: "bg-emerald-100 text-emerald-900",
       PENDING: "bg-amber-100 text-amber-900",

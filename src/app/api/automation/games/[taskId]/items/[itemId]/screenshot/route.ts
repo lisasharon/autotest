@@ -32,13 +32,15 @@ function screenshotPage(taskId: string, itemId: string) {
     img { max-width: 100vw; max-height: 100vh; object-fit: contain; }
     button {
       position: fixed; top: 16px; right: 16px; z-index: 2;
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 40px; height: 40px;
       border: 0; border-radius: 6px; background: #fff; color: #111;
-      padding: 8px 14px; font: 14px/1.2 sans-serif; cursor: pointer;
+      padding: 0; cursor: pointer;
     }
   </style>
 </head>
 <body>
-  <button type="button" id="close">关闭</button>
+  <button type="button" id="close" aria-label="关闭" title="关闭"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg></button>
   <img alt="诊断截图" src="${src}">
   <script>
     const back = ${JSON.stringify(back)};

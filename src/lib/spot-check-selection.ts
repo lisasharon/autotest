@@ -1,4 +1,4 @@
-export type SpotMode = "vendor" | "selected";
+export type SpotMode = "vendor" | "one-vendor" | "selected";
 
 export type SpotGame = {
   gameKey: string;

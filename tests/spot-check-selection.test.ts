@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { cardFromCatalogGame, choosePatrolQueue, orderSelectedQueue, parsePatrolOptions, patrolRecheckKeys, providerShelfPath, resolveStoredPatrolMode, SELECTED_RECHECK_LIMIT, selectedGamePlan, selectedLaunchAllowance, selectedLobbyPath, validateSelectedSamplePlan, vendorSamplePlan } from "@/lib/game-catalog";
+import { cardFromCatalogGame, choosePatrolQueue, oneVendorSamplePlan, orderSelectedQueue, parsePatrolOptions, patrolRecheckKeys, providerShelfPath, resolveStoredPatrolMode, SELECTED_RECHECK_LIMIT, selectedGamePlan, selectedLaunchAllowance, selectedLobbyPath, validateSelectedSamplePlan, vendorSamplePlan } from "@/lib/game-catalog";
 import { buildVendorClickQueue } from "@/runner/game-check-runner";
 import { canStartSelectedSpot, clearSpotGames, filterSpotGames, selectShownGames, spotSelectAllGate, spotSelectionCount, switchSpotMode, toggleSpotGame, type SpotGame } from "@/lib/spot-check-selection";
 
@@ -85,6 +85,41 @@ describe("指定游戏抽查", () => {
     expect(plan[1]).toMatchObject({ vendor: "PP", catalogPath: "/casino/category/provider/PP" });
     const again = vendorSamplePlan(games, "/casino", 1, new Set(["a1", "a2", "a3", "b1"]), () => 0);
     expect(again.map((card) => card.gameKey)).toEqual(["a2", "b1"]);
+  });
+
+  it("指定厂商只抽这一家，数量不够就全部点击", () => {
+    const games = [
+      { gameId: "a1", name: "已查", providerCode: "TADA", entryPath: "/casino/game/a1", status: "1" },
+      { gameId: "a2", name: "未查甲", providerCode: "TADA", entryPath: "/casino/game/a2", status: "1" },
+      { gameId: "a3", name: "未查乙", providerCode: "TADA", entryPath: "/casino/game/a3", status: "1" },
+      { gameId: "b1", name: "另一家", providerCode: "PP", entryPath: "/casino/game/b1", status: "1" },
+      { gameId: "m1", name: "维护中", providerCode: "TADA", entryPath: "/casino/game/m1", status: "1", maintenanceVisible: true },
+    ];
+    const built = oneVendorSamplePlan(games, "/casino", "TADA", 2, new Set(["a1"]), () => 0);
+    if (!("plan" in built)) throw new Error("指定厂商计划没有生成");
+    const plan = built.plan;
+    expect(plan.map((card) => card.gameKey)).toEqual(["a3", "a2"]);
+    expect(plan.every((card) => card.vendor === "TADA" && card.catalogPath === "/casino/category/provider/TADA")).toBe(true);
+    const short = oneVendorSamplePlan(games, "/casino", "PP", 10, new Set(), () => 0);
+    if (!("plan" in short)) throw new Error("厂商 PP 计划没有生成");
+    expect(short.plan.map((card) => card.gameKey)).toEqual(["b1"]);
+    const again = oneVendorSamplePlan(games, "/casino", "TADA", 2, new Set(["a1", "a2", "a3"]), () => 0, (key) => key === "a1" ? 2 : 1);
+    if (!("plan" in again)) throw new Error("查完后的计划没有生成");
+    expect(again.plan.map((card) => card.gameKey)).toEqual(["a2", "a3"]);
+    expect(oneVendorSamplePlan(games, "/casino", "NOPE", 2)).toMatchObject({ error: "当前目录里没有厂商 NOPE" });
+    expect(oneVendorSamplePlan(games, "/casino", "", 2)).toMatchObject({ error: "请选择厂商" });
+    expect(parsePatrolOptions({ mode: "one-vendor", provider: "SG", perVendor: 3 })).toMatchObject({ mode: "one-vendor", provider: "SG", perVendor: 3, gameIds: [] });
+    expect(parsePatrolOptions({ mode: "one-vendor", provider: "坏厂商", perVendor: 3 })).toMatchObject({ mode: "one-vendor", provider: "" });
+    expect(resolveStoredPatrolMode({ mode: "one-vendor", provider: "SG", perVendor: 3 }, [{ gameKey: "a2" }]).mode).toBe("one-vendor");
+    const random = vi.fn(() => [{ gameKey: "random", vendor: "PP" }]);
+    const chosen = choosePatrolQueue({ mode: "one-vendor", perVendor: 2, storedPlan: plan, allCards: [{ gameKey: "b1", vendor: "PP" }], buildRandom: random });
+    expect(chosen.queue.map((card) => card.gameKey)).toEqual(["a3", "a2"]);
+    expect(chosen.usedRandom).toBe(false);
+    expect(random).not.toHaveBeenCalled();
+    const empty = choosePatrolQueue({ mode: "one-vendor", perVendor: 2, storedPlan: [], allCards: [{ gameKey: "b1", vendor: "PP" }], buildRandom: random });
+    expect(empty.queue).toEqual([]);
+    expect(empty.error).toContain("指定厂商");
+    expect(random).not.toHaveBeenCalled();
   });
 
   it("重复 ID 去重，缺失 ID 返回明确错误", () => {

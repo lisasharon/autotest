@@ -106,7 +106,7 @@ describe("目录候选和厂商规则", () => {
     expect(view.items.map((item) => item.resultLabel)).toEqual(["未检查", "进入失败"]);
     expect(view.tally.unchecked).toBe(1);
     expect(view.tally.failed).toBe(1);
-    expect(view.tally.passed + view.tally.opened + view.tally.failed + view.tally.left + view.tally.timeout + view.tally.skipped + view.tally.needsHuman + view.tally.unchecked + view.tally.checking).toBe(view.tally.total);
+    expect(view.tally.passed + view.tally.opened + view.tally.failed + view.tally.left + view.tally.timeout + view.tally.loading + view.tally.skipped + view.tally.needsHuman + view.tally.unchecked + view.tally.checking).toBe(view.tally.total);
     const timed = parseDiscoveryCommand({ section: "results", page: 1, pageSize: 10, result: "TIMEOUT" });
     if ("error" in timed) throw new Error(timed.error);
     const timedView = presentCheckResults([
@@ -158,7 +158,7 @@ describe("目录候选和厂商规则", () => {
     expect(restored?.perVendor).toBe("5");
     expect(restored?.startedId).toBe("task-1");
     expect(restored?.teaching).toBe("observing");
-    expect(restored?.gameQuery).toEqual({ page: 2, pageSize: 20, q: "ace", status: "OPEN" });
+    expect(restored?.gameQuery).toEqual({ page: 2, pageSize: 20, q: "ace", status: "OPEN", vendor: "" });
     expect(parseGamePageState("not-json")).toBeNull();
   });
 

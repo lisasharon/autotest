@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { assessLaunchSignals, gameLoadFailureExcerpt } from "@/lib/game-catalog";
-import { classifyDisplayedResult, gameIdList, parseDiscoveryCommand, presentCheckResults, presentDiscovery, reportNextAction } from "@/lib/game-discovery-view";
+import { classifyDisplayedResult, gameIdList, historyReportPhase, interruptedCheckCanResume, parseDiscoveryCommand, presentCheckResults, presentDiscovery, reportContinueAction, reportNextAction } from "@/lib/game-discovery-view";
 
 const locateEvidence = "失败阶段：定位卡片。目录 /casino/category/provider/PP。直接定位失败。搜索结果加载超时。搜索结果 0 条。未点击。";
 
@@ -241,6 +241,35 @@ describe("展示层超时分类", () => {
     expect(view.gameKeys).toEqual(["302"]);
   });
 
+  it("游戏目录按厂商代码筛选，下拉使用预览里的厂商名字", () => {
+    const parsed = parseDiscoveryCommand({ section: "games", page: 1, pageSize: 10, vendor: "SG", q: "SG" });
+    if ("error" in parsed) throw new Error(parsed.error);
+    const view = presentDiscovery({
+      games: [
+        { name: "糖果", gameKey: "2347369", vendor: "SG", vendorName: "SpinomenalGame", catalogStatus: "OPEN", statusText: "已开启", foundVia: "接口清单", discoveredAt: "2026-11-15T00:00:00.000Z" },
+        { name: "宝藏", gameKey: "9", vendor: "TADA", vendorName: "TaDa", catalogStatus: "OPEN", statusText: "已开启", foundVia: "接口清单", discoveredAt: "2026-11-15T00:00:00.000Z" },
+      ],
+      requests: [],
+      confirmedKeys: [],
+      command: parsed.command,
+    });
+    expect(view.vendors).toEqual([{ code: "SG", name: "SpinomenalGame" }, { code: "TADA", name: "TaDa" }]);
+    expect(view.items).toEqual([]);
+    const named = parseDiscoveryCommand({ section: "games", page: 1, pageSize: 10, vendor: "SG", q: "糖果" });
+    if ("error" in named) throw new Error(named.error);
+    const matched = presentDiscovery({
+      games: [
+        { name: "糖果", gameKey: "2347369", vendor: "SG", vendorName: "SpinomenalGame", catalogStatus: "OPEN", statusText: "已开启", foundVia: "接口清单", discoveredAt: "2026-11-15T00:00:00.000Z" },
+        { name: "宝藏", gameKey: "9", vendor: "TADA", vendorName: "TaDa", catalogStatus: "OPEN", statusText: "已开启", foundVia: "接口清单", discoveredAt: "2026-11-15T00:00:00.000Z" },
+      ],
+      requests: [],
+      confirmedKeys: [],
+      command: named.command,
+    });
+    expect(matched.total).toBe(1);
+    expect(matched.items[0]).toMatchObject({ gameKey: "2347369", vendorName: "SpinomenalGame" });
+  });
+
   it("厂商下拉按厂商筛选，名称和 ID 不再匹配厂商", () => {
     const rows = [
       { name: "糖果", gameKey: "2347369", vendor: "SG", catalogStatus: "OPEN", checkStatus: "FAILED", summary: "进入失败", durationMs: 1000 },
@@ -261,12 +290,35 @@ describe("展示层超时分类", () => {
     const stale = reportNextAction({ check: "未开始", catalog: "已完成", errorMessage: "登录授权已失效，请重新授权。不会另开浏览器。" });
     expect(stale).toMatchObject({ label: "重新授权", href: "/automation/browser" });
     const live = reportNextAction({ check: "未开始", catalog: "已完成", errorMessage: "登录授权已失效，请重新授权。不会另开浏览器。", grant: "AUTHORIZED", connection: "owned" });
-    expect(live).toMatchObject({ label: "去开始检查", href: "/automation/games?tab=check" });
+    expect(live).toMatchObject({ label: "去开始检查", href: "/automation/games?tab=catalog" });
     expect(live?.text).toContain("已连上");
     const paused = reportNextAction({ check: "等待人工处理", catalog: "已完成", errorMessage: "登录授权已失效，请重新授权。不会另开浏览器。", grant: "AUTHORIZED", connection: "owned", unchecked: 8 });
     expect(paused).toMatchObject({ label: "继续检查", action: "resume" });
     expect(paused?.text).toContain("已连上");
     expect(paused?.text).toContain("8");
+  });
+
+  it("历史报告只区分执行中、已完成和中断，旧中断不能继续", () => {
+    expect(historyReportPhase({ status: "RUNNING", finishedAt: null, remaining: true })).toBe("running");
+    expect(historyReportPhase({ status: "PASSED", finishedAt: "2026-11-16T00:00:00.000Z", remaining: false })).toBe("done");
+    expect(historyReportPhase({ status: "FAILED", finishedAt: "2026-11-16T00:00:00.000Z", remaining: false })).toBe("done");
+    expect(historyReportPhase({ status: "FAILED", finishedAt: "2026-11-16T00:00:00.000Z", remaining: true })).toBe("interrupted");
+    expect(historyReportPhase({ status: "CANCELLED", finishedAt: "2026-11-16T00:00:00.000Z", remaining: true })).toBe("interrupted");
+    expect(historyReportPhase({ status: "CANCELLED", finishedAt: "2026-11-16T00:00:00.000Z", remaining: false })).toBe("interrupted");
+    expect(historyReportPhase({ status: "NEEDS_HUMAN", finishedAt: "2026-11-16T00:00:00.000Z", remaining: false })).toBe("interrupted");
+    expect(interruptedCheckCanResume({ phase: "interrupted", remaining: true, hasNewerTask: false })).toBe(true);
+    expect(interruptedCheckCanResume({ phase: "interrupted", remaining: true, hasNewerTask: true })).toBe(false);
+    expect(interruptedCheckCanResume({ phase: "done", remaining: false, hasNewerTask: false })).toBe(false);
+    const blocked = reportContinueAction({
+      canContinue: false,
+      unchecked: 6,
+      authReady: true,
+      nextAction: { text: "授权浏览器已连上。还有 6 个游戏没点。可以继续检查。", href: "", label: "继续检查", action: "resume" as const },
+    });
+    expect(blocked).toBeNull();
+    const current = reportContinueAction({ canContinue: true, unchecked: 6, authReady: true, nextAction: null });
+    expect(current).toMatchObject({ label: "继续抽查", action: "resume" });
+    expect(current?.text).toContain("6");
   });
 
   it("浏览器没回到目录时，说明换成继续抽查", () => {
@@ -289,6 +341,11 @@ describe("展示层超时分类", () => {
     expect(judged).toMatchObject({ verdict: "failed", basis: "游戏画面显示加载失败" });
     const shown = classifyDisplayedResult({ checkStatus: "FAILED", summary: "加载失败", durationMs: 1000, evidence: "游戏画面显示加载失败：加载游戏时出错" });
     expect(shown).toMatchObject({ result: "FAILED", resultLabel: "加载失败" });
+    expect(assessLaunchSignals({ text: "Loading...", title: "Sweet Keno", offOrigin: false, visibleSurface: true, meaningfulPaint: true, brokenMedia: false, flatPlaceholder: false })).toMatchObject({ verdict: "pending" });
+    const loading = classifyDisplayedResult({ checkStatus: "PASSED", summary: "进入成功，未执行投注", durationMs: 70000, evidence: "游戏主体已就绪", launchStage: "UNKNOWN" });
+    expect(loading).toMatchObject({ result: "LOADING", resultLabel: "加载中" });
+    const ready = classifyDisplayedResult({ checkStatus: "PASSED", summary: "进入成功，未执行投注", durationMs: 70000, launchStage: "GAME_READY" });
+    expect(ready).toMatchObject({ result: "PASSED", resultLabel: "进入成功" });
     const parsed = parseDiscoveryCommand({ section: "results", page: 1, pageSize: 10, result: "NOT_PASSED" });
     if ("error" in parsed) throw new Error(parsed.error);
     const view = presentCheckResults([

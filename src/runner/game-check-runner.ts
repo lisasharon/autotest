@@ -199,7 +199,7 @@ export async function runGameCheck(input: {
     }
   }
   const chosen = choosePatrolQueue({
-    mode: input.selectionMode === "selected" ? "selected" : "vendor",
+    mode: input.selectionMode === "selected" ? "selected" : input.selectionMode === "one-vendor" ? "one-vendor" : "vendor",
     perVendor: input.perVendor,
     storedPlan: input.samplePlan || [],
     allCards: read.cards.map((card) => ({ ...card, catalogPath: input.startPath })),
@@ -221,7 +221,9 @@ export async function runGameCheck(input: {
   const launchLimit = chosen.limited ? queue.length : input.maxGames;
   const sampledNotice = input.selectionMode === "selected"
     ? `${read.notice} 按指定的 ${queue.length} 款游戏点击卡片进入，不随机抽取。`
-    : input.perVendor
+    : input.selectionMode === "one-vendor"
+      ? `${read.notice} 先打开全部厂商列表，点开指定厂商，再随机抽查最多 ${input.perVendor || queue.length} 款。`
+      : input.perVendor
       ? `${read.notice} 每个厂商优先抽还没检查过的游戏，最多 ${input.perVendor} 款，在授权浏览器里点击游戏卡片进入。`
       : read.notice;
   const recheckKeys = new Set(input.recheckKeys || []);
@@ -299,8 +301,9 @@ export async function runGameCheck(input: {
     }
     const target = card.catalogPath || input.startPath;
     const beforeCatalog = safePath(input.page.url());
-    let ready = await ensureCatalog(input.page, input.origin, target);
-    if (ready && target !== input.startPath) ready = await ensureCatalog(input.page, input.origin, input.startPath);
+    const viaProviderList = input.selectionMode === "one-vendor" && target !== input.startPath;
+    let ready = await ensureCatalog(input.page, input.origin, target, viaProviderList);
+    if (ready && target !== input.startPath && input.selectionMode !== "one-vendor") ready = await ensureCatalog(input.page, input.origin, input.startPath);
     const afterCatalog = safePath(input.page.url());
     if (ready || beforeCatalog !== afterCatalog) {
       observeGame("game.directory.restored", {
@@ -332,7 +335,7 @@ export async function runGameCheck(input: {
     if (input.stillOwner && !(await input.stillOwner())) break;
     if (judged.stopKind !== "CANCEL" && judged.stopKind !== "AUTH" && judged.stopKind !== "CHALLENGE") {
       const beforeRecover = safePath(input.page.url());
-      const recovered = await recoverToCatalog(input.page, input.origin, card.catalogPath || input.startPath);
+      const recovered = await recoverToCatalog(input.page, input.origin, card.catalogPath || input.startPath, input.selectionMode === "one-vendor");
       const afterRecover = safePath(input.page.url());
       noteInspectorReturn(judged, beforeRecover, afterRecover);
       const preserved = recordLaunchRecovery(judged.launchMeta, { ok: recovered.ok, reason: recovered.reason || "" });
@@ -425,7 +428,7 @@ export function buildVendorClickQueue(cards: GameCard[], startPath: string, perV
   return queue;
 }
 
-async function ensureCatalog(page: import("playwright").Page, origin: string, startPath: string) {
+async function ensureCatalog(page: import("playwright").Page, origin: string, startPath: string, viaProviderList = false) {
   if (page.isClosed()) return "授权页面已关闭";
   if (await isCatalogReady(page, origin, startPath)) return "";
   let pathname = "";
@@ -433,6 +436,12 @@ async function ensureCatalog(page: import("playwright").Page, origin: string, st
     pathname = new URL(startPath, origin).pathname;
   } catch {
     return "目录页面不合法";
+  }
+  if (viaProviderList && /^\/casino\/category\/provider\/[^/]+$/.test(pathname)) {
+    const opened = await openProviderFromList(page, origin, pathname);
+    if (!opened) return "";
+    if (page.isClosed()) return "授权页面已关闭";
+    return opened;
   }
   if (pathname.startsWith("/casino/category/")) {
     const openedByClick = await openCasinoCatalogByClick(page, origin, pathname);
@@ -600,11 +609,77 @@ async function isCatalogReady(page: import("playwright").Page, origin: string, s
   return !covered;
 }
 
-async function recoverToCatalog(page: import("playwright").Page, origin: string, startPath: string) {
+async function openProviderFromList(page: import("playwright").Page, origin: string, providerPath: string) {
+  if (page.isClosed()) return "授权页面已关闭";
+  const code = providerPath.split("/").filter(Boolean).pop() || "";
+  if (!/^[\w.-]{1,40}$/.test(code)) return "没有指定厂商";
+  if (safePath(page.url()) === providerPath && await isCatalogReady(page, origin, providerPath)) return "";
+  const index = "/casino/category/provider";
+  if (safePath(page.url()) !== index) {
+    await reachCasinoLobby(page, origin);
+    if (page.isClosed()) return "授权页面已关闭";
+    if (safePath(page.url()) !== index) {
+      const clicked = await clickResolvedPath(page, index, "查看全部");
+      if (!clicked || !(await waitForExactPath(page, index, 5_000))) return "没有点开全部厂商列表";
+    }
+  }
+  const clickedVendor = await clickResolvedPath(page, providerPath);
+  if (!clickedVendor || !(await waitForExactPath(page, providerPath, 5_000))) return `厂商列表里没有进入 ${code}`;
+  return "";
+}
+
+async function clickResolvedPath(page: import("playwright").Page, hrefPath: string, label = "") {
+  const expected = hrefPath.split("?")[0];
+  if (!expected.startsWith("/casino/category/")) return false;
+  for (let step = 0; step < 12; step += 1) {
+    const marked = await page.evaluate(({ path, wanted }) => {
+      document.querySelectorAll("[data-autotest-provider-list]").forEach((node) => node.removeAttribute("data-autotest-provider-list"));
+      const banned = /存款|提款|提现|充值|下注|投注|领取|旋转|购买|重试|优惠活动/;
+      const hit = Array.from(document.querySelectorAll("a[href]")).find((anchor) => {
+        const raw = (anchor.getAttribute("href") || "").split("?")[0];
+        let pathname = raw;
+        try { pathname = new URL(raw, location.origin).pathname; } catch { /* 使用原文 */ }
+        const text = (anchor.textContent || "").replace(/\s+/g, " ").trim();
+        if (banned.test(`${text} ${pathname}`)) return false;
+        if (wanted && text !== wanted) return false;
+        return pathname === path;
+      }) as HTMLElement | undefined;
+      if (!hit) return false;
+      hit.setAttribute("data-autotest-provider-list", "1");
+      hit.scrollIntoView({ block: "center", inline: "nearest" });
+      return true;
+    }, { path: expected, wanted: label }).catch(() => false);
+    if (marked) {
+      await page.locator("[data-autotest-provider-list='1']").first().click({ timeout: 3000, noWaitAfter: true }).catch(() => undefined);
+      return true;
+    }
+    const moved = await revealMoreCards(page);
+    if (!moved) break;
+    await page.waitForTimeout(200).catch(() => undefined);
+  }
+  return false;
+}
+
+async function waitForExactPath(page: import("playwright").Page, target: string, timeoutMs: number) {
+  const until = Date.now() + timeoutMs;
+  while (Date.now() < until) {
+    if (page.isClosed()) return false;
+    if (safePath(page.url()) === target) return true;
+    await page.waitForTimeout(200).catch(() => undefined);
+  }
+  return false;
+}
+
+async function recoverToCatalog(page: import("playwright").Page, origin: string, startPath: string, viaProviderList = false) {
   if (page.isClosed()) return { ok: false, reason: "授权页面已关闭，巡检已暂停，等待重新授权。" };
   if (await isCatalogReady(page, origin, startPath)) return { ok: true, reason: "" };
   let target = "";
   try { target = new URL(startPath, origin).pathname; } catch { target = ""; }
+  if (viaProviderList && /^\/casino\/category\/provider\/[^/]+$/.test(target)) {
+    const opened = await openProviderFromList(page, origin, target);
+    if (!opened) return { ok: true, reason: "" };
+    return { ok: false, reason: opened };
+  }
   if (target.startsWith("/casino/category/")) {
     const opened = await openCasinoCatalogByClick(page, origin, target);
     if (!opened) return { ok: true, reason: "" };
@@ -1979,8 +2054,11 @@ async function clickAndJudge(
             const detail = evidenceDetail({ reason: "游戏画面上有继续或开始覆盖层。没有自动点击，因为该按钮可能进入可投注画面或开始一局。", network, consoleErrors, stage: "等待继续", note: surface.note });
             return { ...baseItem(card), checkStatus: "NEEDS_HUMAN", durationMs: elapsed(), summary: "游戏已加载，等待继续确认", screenshotPath: confirmed.path, entryPath: route.game || snapshot.path, pageTitle: snapshot.title, evidence: formatCheckEvidence(detail), evidenceDetail: detail, surface, network };
           }
-          if (!decisionAllowsPass(confirmed)) {
-            lastBasis = "当前游戏画面截图仍是空白或加载占位，不能记为游戏主体已就绪。iframe、load、地址和标题都不能单独算成功。";
+          const stage = settleLaunch({ ...launchFacts, budgetEnded: false }, launchResult).stage;
+          if (!decisionAllowsPass(confirmed) || stage !== "GAME_READY") {
+            lastBasis = stage === "GAME_READY"
+              ? "当前游戏画面截图仍是空白或加载占位，不能记为游戏主体已就绪。iframe、load、地址和标题都不能单独算成功。"
+              : "画面仍是加载中，游戏主体还没有稳定，不能记为进入成功。";
           } else {
             const surface = await describeSurface(surfacePage, input.origin, card.name, catalogPath);
             const where = siblings.otherGameOpen ? `游戏在新标签页 ${siblings.paths[0] || route.game}。` : isGameRoute(snapshot.path) ? `判定时页面仍在游戏路由 ${snapshot.path}，尚未恢复目录。` : "";
@@ -2018,10 +2096,16 @@ async function clickAndJudge(
         const detail = evidenceDetail({ reason: "期限到达时仍看到继续或开始覆盖层。没有自动点击。", network, consoleErrors, stage: "等待继续", note: paint.note });
         return { ...baseItem(card), checkStatus: "NEEDS_HUMAN", durationMs: Math.min(budget, elapsed()), summary: "游戏已加载，等待继续确认", screenshotPath: paint.path, entryPath: route.game || snapshot.path, pageTitle: snapshot.title, evidence: formatCheckEvidence(detail), evidenceDetail: detail, network };
       }
-      if (decisionAllowsPass(paint)) {
+      const stage = settleLaunch({ ...launchFacts, budgetEnded: true }, launchResult).stage;
+      if (decisionAllowsPass(paint) && stage === "GAME_READY") {
         const detail = evidenceDetail({ reason: "游戏主体已就绪：期限前最后一次游戏画面截图有实际内容。没有点击继续、下注或旋转。", network, consoleErrors, stage: "游戏主体", note: paint.note });
         emitSignals(true, elapsed(), route.game || snapshot.path);
         return { ...baseItem(card), checkStatus: "PASSED", durationMs: Math.min(budget, elapsed()), summary: "进入成功，未执行投注", screenshotPath: paint.path, entryPath: route.game || snapshot.path, pageTitle: snapshot.title, evidence: formatCheckEvidence(detail), evidenceDetail: detail, network };
+      }
+      if (decisionAllowsPass(paint)) {
+        const detail = evidenceDetail({ reason: "等到单款期限，画面仍是加载中，不能记为进入成功。没有点击继续、下注或旋转。", network, consoleErrors, stage: "主体加载", note: paint.note });
+        logTimeout(Math.min(budget, elapsed()), route.game || snapshot.path);
+        return { ...baseItem(card), checkStatus: "FAILED", durationMs: Math.min(budget, elapsed()), summary: "加载中", screenshotPath: paint.path, entryPath: route.game || snapshot.path, pageTitle: snapshot.title, evidence: formatCheckEvidence(detail), evidenceDetail: detail, network };
       }
       const unresolved = unresolvedLaunchStatus({ iframeVisible: sawIframe, paintFlat: paint.flat, readable: Boolean(paint.path) });
       if (unresolved.checkStatus === "NEEDS_HUMAN") {
@@ -2063,6 +2147,20 @@ async function clickAndJudge(
             const detail = evidenceDetail({ reason: `期限到达时仍看到继续或开始覆盖层。没有自动点击。${where}`, network, consoleErrors, stage: "等待继续" });
             budgetEnded = true;
             finish({ ...baseItem(card), checkStatus: "NEEDS_HUMAN", durationMs: budget, summary: "游戏已加载，等待继续确认", screenshotPath: paint.path, entryPath: route.game || route.current, evidence: formatCheckEvidence(detail), evidenceDetail: detail, network });
+            return;
+          }
+          const stage = settleLaunch({ ...launchFacts, budgetEnded: true }, launchResult).stage;
+          if (decisionAllowsPass(paint) && stage === "GAME_READY") {
+            const detail = evidenceDetail({ reason: `游戏主体已就绪：期限前最后一次游戏画面截图有实际内容。没有点击继续、下注或旋转。${where}`, network, consoleErrors, stage: "游戏主体" });
+            budgetEnded = true;
+            finish({ ...baseItem(card), checkStatus: "PASSED", durationMs: budget, summary: "进入成功，未执行投注", screenshotPath: paint.path, entryPath: route.game || route.current, evidence: formatCheckEvidence(detail), evidenceDetail: detail, network });
+            return;
+          }
+          if (decisionAllowsPass(paint)) {
+            const detail = evidenceDetail({ reason: `等到单款期限，画面仍是加载中，不能记为进入成功。没有点击继续、下注或旋转。${where}`, network, consoleErrors, stage: "主体加载" });
+            budgetEnded = true;
+            logTimeout(budget, route.game || route.current);
+            finish({ ...baseItem(card), checkStatus: "FAILED", durationMs: budget, summary: "加载中", screenshotPath: paint.path, entryPath: route.game || route.current, evidence: formatCheckEvidence(detail), evidenceDetail: detail, network });
             return;
           }
           const unresolved = unresolvedLaunchStatus({ iframeVisible: sawIframe, paintFlat: paint.flat || !paint.path, readable: Boolean(paint.path) });

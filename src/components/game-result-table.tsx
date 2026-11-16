@@ -21,7 +21,6 @@ type Row = {
   requestSummary: string;
   failureReason: string;
   resultDetail: string;
-  stage?: string;
   checkedAt: string;
   hasScreenshot: boolean;
 };
@@ -36,14 +35,14 @@ const catalogLabel: Record<string, string> = {
 function resultTone(label: string) {
   if (label === "进入成功" || label === "画面已就绪" || label === "启动成功" || label === "入口已打开" || label === "游戏入口已打开") return "PASSED";
   if (label === "进入失败" || label === "加载失败" || label === "站点已离开" || label === "定位失败" || label === "没找到卡片" || label === "启动失败") return "FAILED";
-  if (label === "加载超时" || label === "超时" || label === "启动超时") return "TIMEOUT";
+  if (label === "加载超时" || label === "超时" || label === "启动超时" || label === "加载中") return "TIMEOUT";
   if (label === "已跳过") return "SKIPPED";
   if (label === "待确认" || label === "待人工确认" || label === "需要人工继续" || label === "未确认") return "NEEDS_HUMAN";
   if (label === "检查中") return "CHECKING";
   return "UNCHECKED";
 }
 
-export function GameResultTable({ taskId }: { taskId: string }) {
+export function GameResultTable({ taskId, fixedVendor = "" }: { taskId: string; fixedVendor?: string }) {
   const [query, setQuery] = useState({ page: 1, pageSize: 20, q: "", status: "", result: "", vendor: "" });
   const [rows, setRows] = useState<Row[]>([]);
   const [gameKeys, setGameKeys] = useState<string[]>([]);
@@ -51,7 +50,7 @@ export function GameResultTable({ taskId }: { taskId: string }) {
   const [total, setTotal] = useState(0);
   const [copied, setCopied] = useState("");
   const [openId, setOpenId] = useState("");
-  const [message, setMessage] = useState("");
+  const [shot, setShot] = useState<{ id: string; name: string } | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [queryReady, setQueryReady] = useState(false);
@@ -59,6 +58,15 @@ export function GameResultTable({ taskId }: { taskId: string }) {
   useEffect(() => {
     void load(query);
   }, [taskId]);
+
+  useEffect(() => {
+    if (!shot) return;
+    function onKey(event: KeyboardEvent) {
+      if (event.key === "Escape") setShot(null);
+    }
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [shot]);
 
   async function load(next: typeof query) {
     setBusy(true);
@@ -84,45 +92,24 @@ export function GameResultTable({ taskId }: { taskId: string }) {
     }
   }
 
-  async function copy(scope: "filtered" | "all", format: "tsv" | "json") {
-    setMessage("");
-    try {
-      const data = await api<{ text: string; count: number }>("/api/automation/games/discovery", {
-        method: "POST",
-        body: JSON.stringify({ taskId, section: "results", format, scope, ...query }),
-      });
-      await copyText(data.text);
-      setMessage(`已复制 ${data.count} 行${format === "json" ? " JSON" : ""}`);
-    } catch (err) {
-      setMessage(err instanceof Error ? err.message : "复制失败");
-    }
-  }
-
-  async function confirmSeen(itemId: string) {
-    setMessage("");
-    setError("");
-    try {
-      await api("/api/automation/games/" + taskId, { method: "POST", body: JSON.stringify({ itemId, seen: true }) });
-      setMessage("已记录人工确认看见画面。没有代点，也不是投注成功。");
-      await load(query);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "没有保存确认");
-    }
-  }
-
   return (
     <section id="results" className="min-w-0 rounded-xl border border-[#e6e9f2] bg-white p-4">
       <h2 className="text-sm font-medium">游戏结果</h2>
       {error ? <Alert>{error}</Alert> : null}
-      {message ? <Alert tone={message.startsWith("已复制") || message.startsWith("已记录") ? "info" : "error"}>{message}</Alert> : null}
       <form className="mt-3 flex flex-wrap items-end gap-2" autoComplete="off" onSubmit={(event) => event.preventDefault()}>
         <Field label="厂商">
-          <div className="w-36">
-            <Select value={query.vendor} onChange={(event) => { const next = { ...query, vendor: event.target.value, page: 1 }; setQuery(next); void load(next); }}>
-              <option value="">全部</option>
-              {vendors.map((vendor) => <option key={vendor} value={vendor}>{vendor}</option>)}
-            </Select>
-          </div>
+          {fixedVendor ? (
+            <div className="w-36">
+              <p className="flex w-full items-center rounded-md border border-[#d9d0c2] bg-white px-3 py-2 text-sm text-slate-800">{fixedVendor}</p>
+            </div>
+          ) : (
+            <div className="w-36">
+              <Select value={query.vendor} onChange={(event) => { const next = { ...query, vendor: event.target.value, page: 1 }; setQuery(next); void load(next); }}>
+                <option value="">全部</option>
+                {vendors.map((vendor) => <option key={vendor} value={vendor}>{vendor}</option>)}
+              </Select>
+            </div>
+          )}
         </Field>
         <Field label="名称 / ID">
           <div className="w-52">
@@ -159,12 +146,8 @@ export function GameResultTable({ taskId }: { taskId: string }) {
         <Button type="button" variant="secondary" disabled={busy} onClick={() => void load({ ...query, page: 1 })}>筛选</Button>
         <Button type="button" variant="secondary" disabled={busy} onClick={() => { const next = { page: 1, pageSize: 20, q: "", status: "", result: "", vendor: "" }; setQuery(next); void load(next); }}>重置</Button>
       </form>
-      <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+      <div className="mt-2 text-xs text-slate-500">
         <span>{busy ? "正在读取结果" : `当前筛选 ${total} 条，每页 20 条`}</span>
-        <span className="flex gap-2">
-          <button type="button" className="text-[#4338ca]" onClick={() => void copy("filtered", "tsv")}>复制筛选</button>
-          <button type="button" className="text-[#4338ca]" onClick={() => void copy("all", "json")}>复制全部 JSON</button>
-        </span>
       </div>
       <div className="mt-3 max-w-full overflow-x-auto">
         <table className="w-full min-w-[640px] text-left text-sm [&_td]:align-middle [&_th]:align-middle">
@@ -203,8 +186,7 @@ export function GameResultTable({ taskId }: { taskId: string }) {
                       {row.evidence ? <p className="mt-1">判定依据：{row.evidence}</p> : <p className="mt-1">没有判定依据。</p>}
                       {row.failureReason ? <p className="mt-1">说明：{row.failureReason}</p> : null}
                       {row.requestSummary ? <p className="mt-1">相关请求：{row.requestSummary}</p> : null}
-                      {row.hasScreenshot ? <a className="mt-1 inline-block text-[#4338ca]" href={`/api/automation/games/${taskId}/items/${row.id}/screenshot`}>诊断截图</a> : null}
-                      {row.stage?.includes("需要人工确认") ? <button className="mt-1 block text-[#4338ca]" type="button" onClick={() => void confirmSeen(row.id)}>确认看见画面，不投注</button> : null}
+                      {row.hasScreenshot ? <button type="button" className="mt-1 block text-[#4338ca]" onClick={() => setShot({ id: row.id, name: row.name })}>诊断截图</button> : null}
                     </td>
                   </tr>
                 ) : null}
@@ -214,6 +196,16 @@ export function GameResultTable({ taskId }: { taskId: string }) {
         </table>
       </div>
       <Pagination align="end" page={query.page} pageSize={query.pageSize} total={total} onPage={(page) => { const next = { ...query, page }; setQuery(next); void load(next); }} />
+      {shot ? (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/80 p-4" onClick={() => setShot(null)}>
+          <button type="button" aria-label="关闭" title="关闭" className="absolute right-4 top-4 inline-flex h-10 w-10 items-center justify-center rounded-md bg-white text-slate-900" onClick={(event) => { event.stopPropagation(); setShot(null); }}>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+              <path d="M6 6l12 12M18 6L6 18" />
+            </svg>
+          </button>
+          <img alt={`${shot.name} 诊断截图`} src={`/api/automation/games/${taskId}/items/${shot.id}/screenshot?view=file`} className="max-h-[90vh] max-w-full object-contain" onClick={(event) => event.stopPropagation()} />
+        </div>
+      ) : null}
       {query.result && query.result !== "PASSED" ? (
         <div className="mt-3 rounded-lg border border-[#e6e9f2] bg-[#f8f9fc] p-3">
           <div className="flex flex-wrap items-center justify-between gap-2">

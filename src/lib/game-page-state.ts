@@ -1,9 +1,9 @@
 export const GAME_PAGE_STATE_KEY = "autotest-game-check-page";
 
-export type GamePageTab = "check" | "catalog" | "rules" | "history";
+export type GamePageTab = "catalog" | "history";
 export type GameTeachingView = "idle" | "observing" | "finished";
 
-export type GameListQuery = { page: number; pageSize: number; q: string; status: string };
+export type GameListQuery = { page: number; pageSize: number; q: string; status: string; vendor: string };
 export type RequestListQuery = {
   page: number;
   pageSize: number;
@@ -36,7 +36,7 @@ export type GamePageState = {
 };
 
 export function defaultGameListQuery(): GameListQuery {
-  return { page: 1, pageSize: 10, q: "", status: "" };
+  return { page: 1, pageSize: 10, q: "", status: "", vendor: "" };
 }
 
 export function defaultRequestListQuery(): RequestListQuery {
@@ -48,7 +48,7 @@ export function emptyGamePageState(): GamePageState {
     projectId: "",
     environmentId: "",
     startPath: "/casino",
-    tab: "check",
+    tab: "catalog",
     perVendor: "10",
     launchTimeoutSec: "60",
     recheckFailed: false,
@@ -75,7 +75,7 @@ export function parseGamePageState(raw: string | null): GamePageState | null {
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as Partial<GamePageState>;
-    const tab = parsed.tab === "catalog" || parsed.tab === "rules" || parsed.tab === "history" || parsed.tab === "check" ? parsed.tab : "check";
+    const tab = parsed.tab === "history" ? "history" : "catalog";
     const teaching = parsed.teaching === "observing" || parsed.teaching === "finished" || parsed.teaching === "idle" ? parsed.teaching : "idle";
     const games = parsed.gameQuery && typeof parsed.gameQuery === "object" ? parsed.gameQuery : defaultGameListQuery();
     const requests = parsed.requestQuery && typeof parsed.requestQuery === "object" ? parsed.requestQuery : defaultRequestListQuery();
@@ -97,6 +97,7 @@ export function parseGamePageState(raw: string | null): GamePageState | null {
         pageSize: pageNumber(games.pageSize, 10),
         q: text(games.q, 80),
         status: text(games.status, 40),
+        vendor: text(games.vendor, 40),
       },
       requestQuery: {
         page: pageNumber(requests.page, 1),
