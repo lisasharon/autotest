@@ -1,5 +1,5 @@
 import type { Locator, Page } from "playwright";
-import { assertAllowedClick, extractLabeledAmount, extractTicketNo, myBetsHasTicket, nextSlipAction, SPORTS_BET_PROBE_STAKE, stakeButtonAction, stakeLooksEmpty, type SportsBetStepId } from "@/lib/sports-bet-script";
+import { assertAllowedClick, extractLabeledAmount, extractTicketNo, looksLikeOddsSelection, myBetsHasTicket, nextSlipAction, pickRandomIndex, pickSportsTab, SPORTS_BET_PROBE_STAKE, stakeButtonAction, stakeLooksEmpty, type SportsBetStepId } from "@/lib/sports-bet-script";
 
 export type SportsBetStepResult = {
   id: SportsBetStepId;
@@ -42,9 +42,10 @@ export async function runSportsBet(page: Page): Promise<SportsBetRunResult> {
   };
 
   await run("open-sports", async () => {
-    await clickExact(page, "体育");
-    await page.getByText(/热门赛事|全场独赢|我的注单/).first().waitFor({ timeout: STEP_MS }).catch(() => undefined);
-    return "已点顶部「体育」。没有点存款，也没有点立即刷新。";
+    const tab = pickSportsTab();
+    await clickExact(page, tab);
+    await page.getByText(/热门赛事|全场独赢|滚球|我的注单/).first().waitFor({ timeout: STEP_MS }).catch(() => undefined);
+    return `已点顶部「${tab}」。没有点存款，也没有点立即刷新。`;
   });
 
   await run("pick-odds", async () => {
@@ -52,12 +53,12 @@ export async function runSportsBet(page: Page): Promise<SportsBetRunResult> {
       selection = await readSlip(page);
       return selection ? `注单已经打开，沿用当前盘口：${selection}` : "注单已经打开，沿用当前盘口。";
     }
-    selection = await clickHomeWin(page);
+    selection = await clickRandomOdds(page);
     const field = await stakeField(page);
-    if (!field) throw new Error("点了主胜，右侧没有出现投注金额。");
+    if (!field) throw new Error("点了盘口，右侧没有出现投注金额。");
     const slip = await readSlip(page);
     if (slip) selection = slip;
-    return `已点主胜盘口：${selection || "主胜"}`;
+    return `已随机点盘口：${selection || "已选盘口"}`;
   });
 
   await run("enter-stake", async () => {
@@ -136,12 +137,38 @@ export async function runSportsBet(page: Page): Promise<SportsBetRunResult> {
   await run("my-bets", async () => {
     await clickExact(page, "我的注单");
     await page.waitForURL(/\/mybets/, { timeout: STEP_MS }).catch(() => undefined);
-    const body = await page.locator("body").innerText().catch(() => "");
-    if (!myBetsHasTicket(body, ticketNo)) throw new Error(`我的注单未结算里没有看到注单号 ${ticketNo}。`);
+    await openUnsettledTab(page);
+    if (!(await waitForMyBetsTicket(page, ticketNo))) {
+      throw new Error(`我的注单未结算里没有看到注单号 ${ticketNo}。`);
+    }
     return `未结算里有注单号 ${ticketNo}。没有点提前结算。`;
   });
 
   return { selection, stake, payout, ticketNo, steps };
+}
+
+async function openUnsettledTab(page: Page) {
+  const tab = page.getByRole("tab", { name: /^未结算$/ }).first();
+  if (await tab.isVisible().catch(() => false)) {
+    await tab.click({ timeout: STEP_MS }).catch(() => undefined);
+    return;
+  }
+  const text = page.getByText("未结算", { exact: true }).first();
+  if (await text.isVisible().catch(() => false)) await text.click({ timeout: STEP_MS }).catch(() => undefined);
+}
+
+async function waitForMyBetsTicket(page: Page, ticketNo: string) {
+  if (!ticketNo) return false;
+  const deadline = Date.now() + STEP_MS;
+  while (Date.now() < deadline) {
+    const body = await page.locator("body").innerText().catch(() => "");
+    if (myBetsHasTicket(body, ticketNo)) return true;
+    const visible = page.getByText(ticketNo).first();
+    if (await visible.isVisible().catch(() => false) && /\/mybets/.test(page.url())) return true;
+    await page.waitForTimeout(400).catch(() => undefined);
+  }
+  const body = await page.locator("body").innerText().catch(() => "");
+  return myBetsHasTicket(body, ticketNo);
 }
 
 async function acceptOddsChange(page: Page) {
@@ -184,22 +211,50 @@ async function clickExact(page: Page, label: string) {
   throw new Error(`页面上没有「${label}」。`);
 }
 
-async function clickHomeWin(page: Page) {
-  const match = /主胜/;
+async function clickRandomOdds(page: Page) {
+  const candidates = await collectOddsCandidates(page);
+  if (!candidates.length) throw new Error("当前列表里没有找到可点的盘口。");
+  const order = shuffledIndexes(candidates.length);
+  for (const index of order.slice(0, Math.min(order.length, 8))) {
+    const item = candidates[index];
+    if (!item) continue;
+    if (!(await item.locator.isVisible().catch(() => false))) continue;
+    if (!(await item.locator.isEnabled().catch(() => true))) continue;
+    assertAllowedClick(item.name);
+    await item.locator.click({ timeout: STEP_MS });
+    const field = await stakeField(page);
+    if (field) return item.name.slice(0, 80);
+  }
+  throw new Error("随机点了盘口，右侧没有出现投注金额。");
+}
+
+async function collectOddsCandidates(page: Page) {
+  const match = /主胜|客胜|和局|平局|[大小]\s*\d|[单双]|[+-]\d{2,}|\d+\.\d{2}/;
   const groups = [page.getByRole("checkbox", { name: match }), page.getByRole("button", { name: match }), page.getByRole("radio", { name: match })];
+  const candidates: Array<{ locator: Locator; name: string }> = [];
   for (const group of groups) {
     const count = await group.count().catch(() => 0);
-    for (let index = 0; index < Math.min(count, 12); index += 1) {
-      const item = group.nth(index);
-      if (!(await item.isVisible().catch(() => false))) continue;
-      if (!(await item.isEnabled().catch(() => true))) continue;
-      const name = ((await item.innerText().catch(() => "")) || "主胜").replace(/\s+/g, " ").trim();
-      assertAllowedClick(name);
-      await item.click({ timeout: STEP_MS });
-      return name.slice(0, 80);
+    for (let index = 0; index < Math.min(count, 40); index += 1) {
+      const locator = group.nth(index);
+      if (!(await locator.isVisible().catch(() => false))) continue;
+      if (!(await locator.isEnabled().catch(() => true))) continue;
+      const name = ((await locator.innerText().catch(() => "")) || (await locator.getAttribute("aria-label").catch(() => "")) || "").replace(/\s+/g, " ").trim();
+      if (!looksLikeOddsSelection(name || "主胜")) continue;
+      candidates.push({ locator, name: (name || "盘口").slice(0, 80) });
     }
   }
-  throw new Error("没有找到可点的主胜盘口。");
+  return candidates;
+}
+
+function shuffledIndexes(length: number) {
+  const indexes = Array.from({ length }, (_, index) => index);
+  for (let i = indexes.length - 1; i > 0; i -= 1) {
+    const j = pickRandomIndex(i + 1);
+    const left = indexes[i]!;
+    indexes[i] = indexes[j]!;
+    indexes[j] = left;
+  }
+  return indexes;
 }
 
 async function stakeField(page: Page) {
@@ -217,7 +272,7 @@ async function readSlip(page: Page) {
     let current = node.parentElement;
     for (let depth = 0; depth < 8 && current; depth += 1) {
       const value = (current.innerText || "").replace(/\s+/g, " ").trim();
-      if (value.includes("主胜") && value.includes("投注")) return value.slice(0, 180);
+      if (value.includes("投注") && value.length > 8) return value.slice(0, 180);
       current = current.parentElement;
     }
     return "";

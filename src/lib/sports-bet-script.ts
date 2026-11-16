@@ -20,16 +20,43 @@ export const SPORTS_BET_SAMPLE = {
   cashoutShown: "提前结算 21.64",
 } as const;
 
+export const SPORTS_BET_TABS = ["体育", "滚球"] as const;
+
+export type SportsBetTab = (typeof SPORTS_BET_TABS)[number];
+
+export function pickSportsTab(random: () => number = Math.random): SportsBetTab {
+  const index = Math.floor(random() * SPORTS_BET_TABS.length);
+  return SPORTS_BET_TABS[Math.max(0, Math.min(SPORTS_BET_TABS.length - 1, index))] || "体育";
+}
+
+export function pickRandomIndex(length: number, random: () => number = Math.random) {
+  if (length <= 0) return -1;
+  return Math.floor(random() * length);
+}
+
+export function looksLikeOddsSelection(label: string) {
+  const text = label.replace(/\s+/g, " ").trim();
+  if (!text || text.length > 80) return false;
+  try {
+    assertAllowedClick(text);
+  } catch {
+    return false;
+  }
+  if (stakeButtonAction(text) !== "ignore") return false;
+  if (/^(体育|滚球|直播|娱乐场|我的注单|完成|热门|全部|优惠活动)$/.test(text)) return false;
+  return /(主胜|客胜|和局|平局|[大小]\s*\d|[单双]|[+-]\d{2,}|\d+\.\d{2})/.test(text);
+}
+
 export const SPORTS_BET_STEPS = [
   {
     id: "open-sports",
-    label: "打开体育盘口",
-    detail: "在授权浏览器里点顶部「体育」，停在体育盘口。不点「存款」，不点「立即刷新」。",
+    label: "打开体育或滚球",
+    detail: "在授权浏览器里随机点顶部「体育」或「滚球」，停在对应盘口列表。不点「存款」，不点「立即刷新」。",
   },
   {
     id: "pick-odds",
     label: "点击可投注盘口",
-    detail: `点一场「${SPORTS_BET_SAMPLE.market}」的${SPORTS_BET_SAMPLE.pick}。这次人工点的是${SPORTS_BET_SAMPLE.league}，${SPORTS_BET_SAMPLE.match}，${SPORTS_BET_SAMPLE.pick} ${SPORTS_BET_SAMPLE.oddsShown}。再跑时点当前列表里第一场还能点的主胜。`,
+    detail: `在当前 tab 下随机点一个还能投的盘口，不固定第一场。人工样例是${SPORTS_BET_SAMPLE.league}，${SPORTS_BET_SAMPLE.match}，${SPORTS_BET_SAMPLE.pick} ${SPORTS_BET_SAMPLE.oddsShown}。`,
   },
   {
     id: "enter-stake",
@@ -92,7 +119,9 @@ export function extractLabeledAmount(text: string, label: string) {
 }
 
 export function myBetsHasTicket(text: string, ticketNo: string) {
-  return Boolean(ticketNo) && text.includes("未结算") && text.includes(ticketNo);
+  if (!ticketNo) return false;
+  const compact = text.replace(/\s+/g, "");
+  return compact.includes("未结算") && compact.includes(ticketNo);
 }
 
 export function stakeLooksEmpty(value: string) {

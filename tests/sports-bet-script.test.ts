@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { assertAllowedClick, extractLabeledAmount, extractTicketNo, myBetsHasTicket, nextSlipAction, SPORTS_BET_SAMPLE, SPORTS_BET_STEPS, stakeButtonAction, stakeLooksEmpty } from "@/lib/sports-bet-script";
+import { assertAllowedClick, extractLabeledAmount, extractTicketNo, looksLikeOddsSelection, myBetsHasTicket, nextSlipAction, pickRandomIndex, pickSportsTab, SPORTS_BET_SAMPLE, SPORTS_BET_STEPS, stakeButtonAction, stakeLooksEmpty } from "@/lib/sports-bet-script";
 
 describe("体育投注步骤", () => {
   it("按打开盘口、输入金额、更新最低额、投注、完成、核对我的注单排列", () => {
@@ -14,6 +14,16 @@ describe("体育投注步骤", () => {
     ]);
     expect(SPORTS_BET_STEPS.map((step) => step.detail).join("\n")).toContain(SPORTS_BET_SAMPLE.ticketNo);
     expect(SPORTS_BET_STEPS.map((step) => step.detail).join("\n")).toContain("不点");
+    expect(SPORTS_BET_STEPS.find((step) => step.id === "open-sports")?.detail).toContain("体育");
+    expect(SPORTS_BET_STEPS.find((step) => step.id === "open-sports")?.detail).toContain("滚球");
+    expect(SPORTS_BET_STEPS.find((step) => step.id === "pick-odds")?.detail).toContain("随机");
+    expect(pickSportsTab(() => 0)).toBe("体育");
+    expect(pickSportsTab(() => 0.9)).toBe("滚球");
+    expect(pickRandomIndex(5, () => 0.99)).toBe(4);
+    expect(looksLikeOddsSelection("主胜 +101")).toBe(true);
+    expect(looksLikeOddsSelection("客胜")).toBe(true);
+    expect(looksLikeOddsSelection("存款")).toBe(false);
+    expect(looksLikeOddsSelection("提前结算 19.96")).toBe(false);
   });
 
   it("只允许点盘口、更新金额、投注、完成和我的注单", () => {
@@ -52,6 +62,7 @@ describe("体育投注步骤", () => {
     expect(extractLabeledAmount(panel, "提交金额")).toBe("25.00");
     expect(extractLabeledAmount(panel, "预计返还")).toBe("50.25");
     expect(myBetsHasTicket(`未结算 ${SPORTS_BET_SAMPLE.ticketNo} 投注金额 25.00`, SPORTS_BET_SAMPLE.ticketNo)).toBe(true);
+    expect(myBetsHasTicket(`未结算\n5384 2936 7840 4413\n投注金额`, "5384293678404413")).toBe(true);
     expect(myBetsHasTicket("已结算", SPORTS_BET_SAMPLE.ticketNo)).toBe(false);
   });
 });

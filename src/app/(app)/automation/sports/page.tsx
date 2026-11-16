@@ -5,6 +5,7 @@ import { PageFrame } from "@/components/page-frame";
 import { Alert, Badge, Button, Field, Select } from "@/components/ui";
 import { BrowserGrantStatus } from "@/components/browser-grant-status";
 import { api } from "@/lib/client";
+import { copyText } from "@/lib/copy-text";
 import { gameTaskStatusLabel } from "@/lib/labels";
 import { readGamePageState, rememberBrowserScope } from "@/lib/game-page-state";
 import { SPORTS_BET_SAMPLE, SPORTS_BET_STEPS } from "@/lib/sports-bet-script";
@@ -50,6 +51,13 @@ export default function SportsBetPage() {
   const [run, setRun] = useState<Run | null>(null);
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
+  const [copied, setCopied] = useState("");
+
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(""), 1800);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
 
   useEffect(() => {
     let ignore = false;
@@ -74,6 +82,7 @@ export default function SportsBetPage() {
 
   async function start() {
     setError("");
+    setCopied("");
     setPending(true);
     try {
       const data = await api<{ item: Run }>("/api/automation/sports", {
@@ -92,6 +101,7 @@ export default function SportsBetPage() {
 
   async function openRun(id: string) {
     setError("");
+    setCopied("");
     try {
       const data = await api<{ item: Run }>(`/api/automation/sports/${id}`);
       setRun(data.item);
@@ -161,15 +171,30 @@ export default function SportsBetPage() {
               <h2 className="text-sm font-semibold">这次结果</h2>
               <Badge value={run.status}>{gameTaskStatusLabel[run.status as keyof typeof gameTaskStatusLabel] || run.status}</Badge>
             </div>
-            <p className="mt-2 text-sm text-slate-600">{run.summary}</p>
-            <dl className="mt-3 grid gap-2 text-sm md:grid-cols-2">
-              <div><dt className="text-slate-500">盘口</dt><dd>{run.selection || "—"}</dd></div>
-              <div><dt className="text-slate-500">注单号</dt><dd>{run.ticketNo || "—"}</dd></div>
-              <div><dt className="text-slate-500">提交金额</dt><dd>{run.stake || "—"}</dd></div>
-              <div><dt className="text-slate-500">预计返还</dt><dd>{run.payout || "—"}</dd></div>
-            </dl>
-            {run.errorMessage ? <p className="mt-2 text-sm text-red-700">{run.errorMessage}</p> : null}
+            {run.status === "PASSED" && run.ticketNo ? (
+              <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
+                <span className="text-slate-500">注单号</span>
+                <span className="font-medium text-slate-900">{run.ticketNo}</span>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  className="px-2 py-1 text-xs"
+                  onClick={() => {
+                    void copyText(run.ticketNo)
+                      .then(() => setCopied("复制成功"))
+                      .catch(() => setCopied("复制失败"));
+                  }}
+                >
+                  复制
+                </Button>
+              </div>
+            ) : null}
           </section>
+        ) : null}
+        {copied ? (
+          <div role="status" className="pointer-events-none fixed bottom-8 left-1/2 z-[60] -translate-x-1/2 rounded-md bg-slate-900 px-4 py-2 text-sm text-white shadow-lg">
+            {copied}
+          </div>
         ) : null}
         <section className="rounded-xl border border-[#e4e8f2] bg-white p-4">
           <h2 className="text-sm font-semibold">最近记录</h2>
