@@ -7,6 +7,7 @@ import { runSportsBet, type SportsBetStepResult } from "@/runner/sports-bet-runn
 import { requireProjectRole } from "@/server/access";
 import { normalizeBaseUrl, passiveTargetGate } from "@/server/execution-targets";
 import { accessibleProjectWhere } from "@/server/scope";
+import { countRunningSportsParlays, markStaleSportsParlays } from "@/server/sports-parlay-store";
 import { writeAudit } from "@/server/shared";
 
 const STALE_MS = 120_000;
@@ -78,8 +79,11 @@ export async function createSportsBet(user: AppUser, input: unknown) {
     where: { environmentId, status: "RUNNING", startedAt: { lt: new Date(Date.now() - STALE_MS) } },
     data: { status: "FAILED", finishedAt: new Date(), errorMessage: "上一次没有在两分钟内结束。" },
   });
+  await markStaleSportsParlays(environmentId, new Date(Date.now() - STALE_MS), "上一次没有在两分钟内结束。");
   const busy = await prisma.sportsBetRun.count({ where: { environmentId, status: "RUNNING" } });
-  if (busy > 0) throw new ApiError(409, "这个环境正在做体育投注测试");
+  if (busy > 0) throw new ApiError(409, "这个环境正在做单关投注测试");
+  const busyParlay = await countRunningSportsParlays(environmentId);
+  if (busyParlay > 0) throw new ApiError(409, "这个环境正在做串关投注测试，单关先等它结束。");
   const host = new URL(gate.baseUrl).hostname;
   const run = await prisma.sportsBetRun.create({
     data: {

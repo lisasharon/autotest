@@ -1,5 +1,6 @@
 import type { Locator, Page } from "playwright";
 import { assertAllowedClick, extractLabeledAmount, extractTicketNo, looksLikeOddsSelection, myBetsHasTicket, nextSlipAction, pickRandomIndex, pickSportsTab, SPORTS_BET_PROBE_STAKE, stakeButtonAction, stakeLooksEmpty, type SportsBetStepId } from "@/lib/sports-bet-script";
+import { dismissSportsOverlays } from "@/runner/sports-overlays";
 
 export type SportsBetStepResult = {
   id: SportsBetStepId;
@@ -44,11 +45,13 @@ export async function runSportsBet(page: Page): Promise<SportsBetRunResult> {
   await run("open-sports", async () => {
     const tab = pickSportsTab();
     await clickExact(page, tab);
+    await dismissSportsOverlays(page);
     await page.getByText(/热门赛事|全场独赢|滚球|我的注单/).first().waitFor({ timeout: STEP_MS }).catch(() => undefined);
-    return `已点顶部「${tab}」。没有点存款，也没有点立即刷新。`;
+    return `已点顶部「${tab}」。活动弹层已关掉。没有点存款，也没有点立即刷新。`;
   });
 
   await run("pick-odds", async () => {
+    await dismissSportsOverlays(page);
     if (await stakeField(page)) {
       selection = await readSlip(page);
       return selection ? `注单已经打开，沿用当前盘口：${selection}` : "注单已经打开，沿用当前盘口。";
@@ -221,7 +224,12 @@ async function clickRandomOdds(page: Page) {
     if (!(await item.locator.isVisible().catch(() => false))) continue;
     if (!(await item.locator.isEnabled().catch(() => true))) continue;
     assertAllowedClick(item.name);
-    await item.locator.click({ timeout: STEP_MS });
+    try {
+      await item.locator.scrollIntoViewIfNeeded().catch(() => undefined);
+      await item.locator.click({ timeout: 4_000 });
+    } catch {
+      continue;
+    }
     const field = await stakeField(page);
     if (field) return item.name.slice(0, 80);
   }
@@ -229,8 +237,8 @@ async function clickRandomOdds(page: Page) {
 }
 
 async function collectOddsCandidates(page: Page) {
-  const match = /主胜|客胜|和局|平局|[大小]\s*\d|[单双]|[+-]\d{2,}|\d+\.\d{2}/;
-  const groups = [page.getByRole("checkbox", { name: match }), page.getByRole("button", { name: match }), page.getByRole("radio", { name: match })];
+  const match = /主胜|客胜|和局|平局|[大小]\s*\d|[单双]|[+-]\d{2,}/;
+  const groups = [page.getByRole("checkbox", { name: match }), page.getByRole("radio", { name: match }), page.getByRole("button", { name: match })];
   const candidates: Array<{ locator: Locator; name: string }> = [];
   for (const group of groups) {
     const count = await group.count().catch(() => 0);
@@ -239,8 +247,8 @@ async function collectOddsCandidates(page: Page) {
       if (!(await locator.isVisible().catch(() => false))) continue;
       if (!(await locator.isEnabled().catch(() => true))) continue;
       const name = ((await locator.innerText().catch(() => "")) || (await locator.getAttribute("aria-label").catch(() => "")) || "").replace(/\s+/g, " ").trim();
-      if (!looksLikeOddsSelection(name || "主胜")) continue;
-      candidates.push({ locator, name: (name || "盘口").slice(0, 80) });
+      if (!name || !looksLikeOddsSelection(name)) continue;
+      candidates.push({ locator, name: name.slice(0, 80) });
     }
   }
   return candidates;

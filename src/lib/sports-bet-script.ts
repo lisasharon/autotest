@@ -44,14 +44,19 @@ export function looksLikeOddsSelection(label: string) {
   }
   if (stakeButtonAction(text) !== "ignore") return false;
   if (/^(体育|滚球|直播|娱乐场|我的注单|完成|热门|全部|优惠活动)$/.test(text)) return false;
-  return /(主胜|客胜|和局|平局|[大小]\s*\d|[单双]|[+-]\d{2,}|\d+\.\d{2})/.test(text);
+  // 娱乐场卡片常带 $6.00 / 用户名，不能当体育盘口
+  if (/\$|MX\$|USD|€|£/.test(text)) return false;
+  if (/(主胜|客胜|和局|平局|[大小]\s*\d|[单双]|[+-]\d{2,})/.test(text)) return true;
+  // 纯赔率数字可以；带一串英文游戏名的小数不要
+  if (/^\d+\.\d{2}$/.test(text)) return true;
+  return false;
 }
 
 export const SPORTS_BET_STEPS = [
   {
     id: "open-sports",
     label: "打开体育或滚球",
-    detail: "在授权浏览器里随机点顶部「体育」或「滚球」，停在对应盘口列表。不点「存款」，不点「立即刷新」。",
+    detail: "在授权浏览器里随机点顶部「体育」或「滚球」，停在对应盘口列表。若弹出「专属回归礼」等活动遮罩，先点关闭。不点「存款」，不点「立即刷新」，不点「领取」。",
   },
   {
     id: "pick-odds",

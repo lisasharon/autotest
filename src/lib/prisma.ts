@@ -1,7 +1,11 @@
 import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient, type User } from "@/generated/prisma/client";
+import { PRISMA_CLIENT_BRIDGE_REV } from "@/lib/prisma-client-bridge";
 
-const PRISMA_REVISION = "20261115120000";
+// Keep bridge rev in the revision string so editing the bridge forces client recreate.
+void PRISMA_CLIENT_BRIDGE_REV;
+
+const PRISMA_REVISION = `20261116231000-${PRISMA_CLIENT_BRIDGE_REV}`;
 const globalForPrisma = globalThis as unknown as { prisma?: PrismaClient; prismaRevision?: string };
 
 function databaseUrl() {
@@ -22,13 +26,14 @@ function createPrisma() {
   return new PrismaClient({ adapter });
 }
 
-export function getPrisma() {
-  if (!globalForPrisma.prisma || globalForPrisma.prismaRevision !== PRISMA_REVISION) {
-    void globalForPrisma.prisma?.$disconnect().catch(() => undefined);
+export function getPrisma(): PrismaClient {
+  const current = globalForPrisma.prisma;
+  if (!current || globalForPrisma.prismaRevision !== PRISMA_REVISION) {
+    void current?.$disconnect().catch(() => undefined);
     globalForPrisma.prisma = createPrisma();
     globalForPrisma.prismaRevision = PRISMA_REVISION;
   }
-  return globalForPrisma.prisma;
+  return globalForPrisma.prisma!;
 }
 
 export const prisma = new Proxy({} as PrismaClient, {

@@ -22,8 +22,10 @@ describe("体育投注步骤", () => {
     expect(pickRandomIndex(5, () => 0.99)).toBe(4);
     expect(looksLikeOddsSelection("主胜 +101")).toBe(true);
     expect(looksLikeOddsSelection("客胜")).toBe(true);
+    expect(looksLikeOddsSelection("1.95")).toBe(true);
     expect(looksLikeOddsSelection("存款")).toBe(false);
     expect(looksLikeOddsSelection("提前结算 19.96")).toBe(false);
+    expect(looksLikeOddsSelection("Medusa II, merobettadamxn132411282, $6.00")).toBe(false);
   });
 
   it("只允许点盘口、更新金额、投注、完成和我的注单", () => {

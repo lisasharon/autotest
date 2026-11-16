@@ -142,6 +142,7 @@ model User {
   loginGrants       LoginGrant[]
   gameChecks        GameCheckTask[]        @relation("GameCheckStarter")
   sportsBets        SportsBetRun[]         @relation("SportsBetStarter")
+  sportsParlays     SportsParlayRun[]      @relation("SportsParlayStarter")
   parserRules       GameParserRule[]
   teachingRecords   GameTeachingRecord[]
 
@@ -177,6 +178,7 @@ model Project {
   loginGrants       LoginGrant[]
   gameChecks        GameCheckTask[]
   sportsBets        SportsBetRun[]
+  sportsParlays     SportsParlayRun[]
   parserRules       GameParserRule[]
   teachingRecords   GameTeachingRecord[]
 
@@ -236,6 +238,7 @@ model Environment {
   loginGrants    LoginGrant[]
   gameChecks     GameCheckTask[]
   sportsBets     SportsBetRun[]
+  sportsParlays  SportsParlayRun[]
   parserRules    GameParserRule[]
   teachingRecords GameTeachingRecord[]
 
@@ -818,8 +821,9 @@ model LoginGrant {
   environment Environment     @relation(fields: [environmentId], references: [id], onDelete: Cascade)
   user        User            @relation(fields: [userId], references: [id], onDelete: Restrict)
   tasks       GameCheckTask[]
-  sportsBets  SportsBetRun[]
-  teachings   GameTeachingRecord[]
+  sportsBets    SportsBetRun[]
+  sportsParlays SportsParlayRun[]
+  teachings     GameTeachingRecord[]
 
   @@index([projectId, environmentId, userId])
   @@index([userId, status])
@@ -971,6 +975,38 @@ model SportsBetRun {
   project     Project     @relation(fields: [projectId], references: [id], onDelete: Cascade)
   environment Environment @relation(fields: [environmentId], references: [id], onDelete: Restrict)
   startedBy   User        @relation("SportsBetStarter", fields: [startedById], references: [id], onDelete: Restrict)
+  grant       LoginGrant  @relation(fields: [grantId], references: [id], onDelete: Restrict)
+
+  @@index([projectId, createdAt])
+  @@index([environmentId])
+  @@index([startedById])
+  @@index([grantId])
+}
+
+model SportsParlayRun {
+  id            String         @id @default(cuid())
+  projectId     String
+  environmentId String
+  startedById   String
+  grantId       String
+  status        GameTaskStatus @default(QUEUED)
+  executionMode String         @default("MOCK")
+  selection     String         @default("")
+  ticketNo      String         @default("")
+  stake         String         @default("")
+  payout        String         @default("")
+  legs          Int            @default(0)
+  steps         Json?
+  summary       String         @default("") @db.Text
+  errorMessage  String?        @db.Text
+  startedAt     DateTime?
+  finishedAt    DateTime?
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+
+  project     Project     @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  environment Environment @relation(fields: [environmentId], references: [id], onDelete: Restrict)
+  startedBy   User        @relation("SportsParlayStarter", fields: [startedById], references: [id], onDelete: Restrict)
   grant       LoginGrant  @relation(fields: [grantId], references: [id], onDelete: Restrict)
 
   @@index([projectId, createdAt])

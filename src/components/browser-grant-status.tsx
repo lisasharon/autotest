@@ -31,18 +31,24 @@ export function watchBrowserGrant(reload: () => void) {
 }
 
 export function BrowserGrantStatus({ projectId, environmentId, followSavedScope = false, className = "" }: { projectId: string; environmentId: string; followSavedScope?: boolean; className?: string }) {
-  const [savedProjectId, setSavedProjectId] = useState(() => (followSavedScope ? readGamePageState()?.projectId || "" : projectId));
-  const [savedEnvironmentId, setSavedEnvironmentId] = useState(() => (followSavedScope ? readGamePageState()?.environmentId || "" : environmentId));
+  // 不要在 useState 初值里读 sessionStorage：服务端没有、客户端有，会 hydration 对不上
+  const [savedProjectId, setSavedProjectId] = useState("");
+  const [savedEnvironmentId, setSavedEnvironmentId] = useState("");
+  const [scopeReady, setScopeReady] = useState(!followSavedScope);
   const [grant, setGrant] = useState<Grant | null>(null);
   const [session, setSession] = useState<Session | null>(null);
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
-    if (!followSavedScope) return;
+    if (!followSavedScope) {
+      setScopeReady(true);
+      return;
+    }
     const sync = () => {
       const saved = readGamePageState();
       setSavedProjectId(saved?.projectId || "");
       setSavedEnvironmentId(saved?.environmentId || "");
+      setScopeReady(true);
     };
     sync();
     return watchBrowserGrant(sync);
@@ -50,7 +56,7 @@ export function BrowserGrantStatus({ projectId, environmentId, followSavedScope 
 
   const activeProjectId = followSavedScope ? savedProjectId : projectId;
   const activeEnvironmentId = followSavedScope ? savedEnvironmentId : environmentId;
-  const ready = Boolean(activeProjectId && activeEnvironmentId);
+  const ready = scopeReady && Boolean(activeProjectId && activeEnvironmentId);
 
   useEffect(() => {
     if (!activeProjectId || !activeEnvironmentId) {
@@ -80,7 +86,7 @@ export function BrowserGrantStatus({ projectId, environmentId, followSavedScope 
   const connected = label.code === "AUTHORIZED" && session?.connection === "owned";
   return (
     <p className={`flex flex-wrap items-center gap-2 text-sm text-slate-600 ${className}`}>
-      {ready ? (
+      {!scopeReady ? null : ready ? (
         <>
           <span className="text-xs text-slate-500">授权状态</span>
           <Badge value={label.code}>{label.text}</Badge>

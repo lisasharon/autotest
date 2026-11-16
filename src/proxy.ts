@@ -21,7 +21,11 @@ function dropSession(response: NextResponse) {
 
 export const proxy = auth(async (req) => {
   const { pathname } = req.nextUrl;
-  const isPublic = pathname === "/login" || pathname.startsWith("/api/auth") || pathname === "/api/health";
+  const isPublic =
+    pathname === "/login" ||
+    pathname.startsWith("/api/auth") ||
+    pathname === "/api/health" ||
+    pathname === "/api/dev/shutdown";
   const signedIn = await accountStillExists(req.auth);
   if (isPublic) {
     if (pathname === "/login" && signedIn) return NextResponse.redirect(new URL("/", req.nextUrl));
