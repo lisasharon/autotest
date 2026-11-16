@@ -5,7 +5,7 @@ import { Prisma } from "@/generated/prisma/client";
 import { artifactDir } from "@/lib/config";
 import { ApiError } from "@/lib/errors";
 import { appendLaunchMeta, BUILTIN_PARSER, clampGameCount, classifySurfaceCard, countCards, GAME_CHECK_LIMITS, gameCheckLimits, gameCheckStallLimitMs, listedCatalogStatus, parsePatrolOptions, patrolRecheckKeys, RECOGNITION_RULE, resolveStoredPatrolMode, selectedGamePlan, validateSelectedSamplePlan, vendorSamplePlan, visibleStoredRequests } from "@/lib/game-catalog";
-import { checkCountSummary, checkResultScope, formatCheckProgress, mergeCandidateResults, parseDiscoveryCommand, presentCheckResults, presentDiscovery, publicStopReason, reportHeadings, reportNextAction, tallyStoredResults, type CatalogTotals } from "@/lib/game-discovery-view";
+import { catalogReturnStop, checkCountSummary, checkResultScope, formatCheckProgress, mergeCandidateResults, parseDiscoveryCommand, presentCheckResults, presentDiscovery, publicStopReason, reportHeadings, reportNextAction, tallyStoredResults, type CatalogTotals } from "@/lib/game-discovery-view";
 import { redactText } from "@/lib/logger";
 import { observeGame } from "@/lib/observe-log";
 import { prisma, type AppUser } from "@/lib/prisma";
@@ -688,7 +688,7 @@ async function queryCheckResults(user: AppUser, taskId: string, command: Paramet
   const view = presentCheckResults(merged, command);
   if (command.scope === "selected" && view.items.length === 0) throw new ApiError(400, "没有匹配的选中行");
   if (command.format) return { format: command.format, count: view.items.length, text: view.text };
-  return { total: view.total, page: command.page, pageSize: command.pageSize, items: view.items, ruleLabel: command && task.ruleVersion ? `判据 v${task.ruleVersion}` : "未经验证" };
+  return { total: view.total, page: command.page, pageSize: command.pageSize, items: view.items, gameKeys: view.gameKeys, vendors: view.vendors, ruleLabel: command && task.ruleVersion ? `判据 v${task.ruleVersion}` : "未经验证" };
 }
 
 async function grantDiscovery(user: AppUser, grantId: string) {
@@ -1320,6 +1320,16 @@ function aggregateBatchStatus(batchStatus: "PASSED" | "FAILED" | "CANCELLED" | "
   return batchStatus;
 }
 
+function plannedGamesRemain(catalog: unknown) {
+  const patrol = readStoredPatrol(catalog);
+  const checked = new Set(checkpointFrom(catalog).checkedKeys);
+  return patrol.samplePlan.some((item) => {
+    const id = item.gameKey || item.name;
+    if (!id || checked.has(id)) return false;
+    return item.catalogStatus === "OPEN" || item.catalogStatus === "UNKNOWN";
+  });
+}
+
 function checkpointFrom(catalog: unknown) {
   const record = catalog && typeof catalog === "object" && !Array.isArray(catalog) ? catalog as { checkedKeys?: unknown; attemptedLaunches?: unknown; attemptCounts?: unknown } : {};
   const checkedKeys = Array.isArray(record.checkedKeys) ? record.checkedKeys.map((item) => String(item || "").trim()).filter(Boolean).slice(0, gameCheckLimits().maxRecorded) : [];
@@ -1673,6 +1683,28 @@ export async function confirmGameSurface(user: AppUser, taskId: string, input: u
   return { itemId: saved.id, evidence: saved.evidence, betExecuted: false as const };
 }
 
+async function sessionForTask(user: AppUser, task: { projectId: string; environmentId: string; grant: { id: string; status: string; expiresAt: Date | null; origin: string } }) {
+  const own = await describeGrantSession(task.grant);
+  if (own.grant === "AUTHORIZED" && own.connection === "owned") return own;
+  const current = await prisma.loginGrant.findFirst({
+    where: { userId: user.id, projectId: task.projectId, environmentId: task.environmentId, origin: task.grant.origin, status: "AUTHORIZED" },
+    orderBy: { createdAt: "desc" },
+  });
+  if (!current || current.id === task.grant.id) return own;
+  const live = await describeGrantSession(current);
+  return live.grant === "AUTHORIZED" && live.connection === "owned" ? live : own;
+}
+
+async function grantForResume(user: AppUser, task: { projectId: string; environmentId: string; grant: { id: string; status: string; origin: string } }) {
+  if (task.grant.status === "AUTHORIZED" && hasLiveLogin(task.grant.id)) return task.grant;
+  const current = await prisma.loginGrant.findFirst({
+    where: { userId: user.id, projectId: task.projectId, environmentId: task.environmentId, origin: task.grant.origin, status: "AUTHORIZED" },
+    orderBy: { createdAt: "desc" },
+  });
+  if (current && (hasLiveLogin(current.id) || current.id !== task.grant.id)) return current;
+  return task.grant.status === "AUTHORIZED" ? task.grant : null;
+}
+
 export async function getGameCheck(user: AppUser, taskId: string) {
   await releaseStalledTask(taskId).catch(() => undefined);
   const task = await prisma.gameCheckTask.findFirst({
@@ -1689,7 +1721,8 @@ export async function getGameCheck(user: AppUser, taskId: string) {
   const planTotal = patrol.samplePlan.length > 0 ? patrol.samplePlan.length : tally.total;
   const counts = checkCountSummary({ catalogTotal: Math.max(discovered, planTotal), planTotal, checked: tally.checked });
   const headings = reportHeadings({ status: task.status, discovered, attempted: tally.checked, skipped: tally.skipped, resultKind: task.resultKind, errorMessage: task.errorMessage || "", catalogComplete: catalog.integrity ? catalog.integrity.complete !== false : null });
-  const nextAction = reportNextAction({ check: headings.check, catalog: headings.catalog, errorMessage: task.errorMessage || "", missingPages: catalog.integrity?.missingPages, ruleVersion: task.ruleVersion });
+  const session = await sessionForTask(user, task);
+  const nextAction = reportNextAction({ check: headings.check, catalog: headings.catalog, errorMessage: task.errorMessage || "", missingPages: catalog.integrity?.missingPages, ruleVersion: task.ruleVersion, grant: session.grant, connection: session.connection, unchecked: counts.unchecked });
   return {
     item: {
       ...presentTask(task),
@@ -1704,7 +1737,7 @@ export async function getGameCheck(user: AppUser, taskId: string) {
       perVendor: patrol.perVendor ?? null,
       selectionMode: patrol.mode,
       nextAction,
-      session: await describeGrantSession(task.grant),
+      session,
       paused: !task.finishedAt && task.status === "NEEDS_HUMAN",
       patrol: { total: tally.total, checked: tally.checked, passed: tally.passed, failed: tally.failed + tally.left + tally.timeout, needsHuman: tally.needsHuman, unchecked: tally.unchecked },
     },
@@ -1718,17 +1751,20 @@ export async function resumeGameCheck(user: AppUser, taskId: string) {
   });
   if (!task) throw new ApiError(404, "游戏检查不存在");
   await requireProjectRole(user, task.projectId, "MEMBER");
-  if (task.finishedAt) throw new ApiError(400, "任务已结束，不能继续");
-  if (task.status !== "NEEDS_HUMAN" && task.status !== "QUEUED") throw new ApiError(400, "当前任务不在暂停状态");
-  if (task.grant.status !== "AUTHORIZED") throw new ApiError(400, "请先重新授权，再继续巡检。不会新建浏览器。");
-  const attached = await attachAuthorizedPage(task.grantId, task.grant.origin);
+  const continueStopped = catalogReturnStop(task.errorMessage || "") && task.status !== "CANCELLED" && plannedGamesRemain(task.catalog);
+  const authStopped = /授权|无法连接|连接失效/.test(task.errorMessage || "");
+  if (task.finishedAt && !continueStopped) throw new ApiError(400, "任务已结束，不能继续");
+  if (!continueStopped && !authStopped && task.status !== "NEEDS_HUMAN" && task.status !== "QUEUED") throw new ApiError(400, "当前任务不在暂停状态");
+  const grant = await grantForResume(user, task);
+  if (!grant) throw new ApiError(400, "请先重新授权，再继续巡检。不会新建浏览器。");
+  const attached = await attachAuthorizedPage(grant.id, grant.origin);
   if (!attached.page) {
     throw new ApiError(400, "授权浏览器不在线，巡检保持暂停，没有新建浏览器。");
   }
   await attached.release();
   await prisma.gameCheckTask.update({
     where: { id: task.id },
-    data: { status: "QUEUED", stopKind: "NONE", errorMessage: null, finishedAt: null },
+    data: { status: "QUEUED", stopKind: "NONE", errorMessage: null, finishedAt: null, grantId: grant.id },
   });
   return { item: { id: task.id, status: "QUEUED" as const } };
 }

@@ -18,19 +18,17 @@ export default async function HomePage() {
     listRecentSnapshots(user),
   ]);
   const recent = runs.items.slice(0, 6);
-  const jira = runs.items.filter((item) => item.jiraKey);
   return (
     <PageFrame
       header={(
         <>
           <div>
             <h1 className="text-xl font-semibold">测试工作台</h1>
-            <p className="mt-1 text-sm text-slate-500">从项目进入用例、执行和报告。提测和缺陷流程在公司 Jira，不在本平台处理。</p>
+            <p className="mt-1 text-sm text-slate-500">从项目进入用例和执行。提测和缺陷流程在公司 Jira，不在本平台处理。</p>
           </div>
-          <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+          <div className="grid gap-3 sm:grid-cols-3">
             <Stat href="/projects" label="可访问项目" value={summary.projectCount} />
             <Stat href="/design/cases" label="进入用例库" value="用例" />
-            <Stat href="/reports" label="失败结果" value={summary.failedResults} />
             <Stat href="/automation/api" label="最近执行" value={recent.length} />
           </div>
           <div className="flex flex-wrap gap-2">
@@ -60,7 +58,7 @@ export default async function HomePage() {
           )}
         </section>
         <section className="rounded-xl border border-[#e6e9f2] bg-white p-4 shadow-sm">
-          <div className="mb-3 flex items-center justify-between"><h2 className="font-semibold">最近执行</h2><Link href="/reports" className="text-sm text-[#4f46e5]">报告</Link></div>
+          <div className="mb-3 flex items-center justify-between"><h2 className="font-semibold">最近执行</h2></div>
           {recent.length === 0 ? <p className="text-sm text-slate-500">还没有执行。可以先生成用例，再从接口自动化发起一次测试环境上的执行。</p> : (
             <table className="w-full text-left text-sm">
               <thead className="text-xs text-slate-400"><tr><th className="pb-2">任务</th><th>项目</th><th>状态</th></tr></thead>
@@ -95,9 +93,6 @@ export default async function HomePage() {
               ))}
             </ul>
           )}
-          {jira.length > 0 ? (
-            <p className="mt-4 text-sm text-slate-600">已记录 {jira.length} 条 Jira 引用。<Link className="text-[#4f46e5]" href="/reports/jira">查看</Link></p>
-          ) : null}
         </section>
       </div>
     </PageFrame>

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { classifyDisplayedResult, parseDiscoveryCommand, presentCheckResults } from "@/lib/game-discovery-view";
+import { classifyDisplayedResult, gameIdList, parseDiscoveryCommand, presentCheckResults, presentDiscovery, reportNextAction } from "@/lib/game-discovery-view";
 
 const locateEvidence = "失败阶段：定位卡片。目录 /casino/category/provider/PP。直接定位失败。搜索结果加载超时。搜索结果 0 条。未点击。";
 
@@ -183,5 +183,99 @@ describe("展示层超时分类", () => {
     ], parsed.command);
     expect(view.items[0]?.requestSummary).toBe("GET /api/games 200");
     expect(view.items[0]?.resultLabel).toBe("进入失败");
+  });
+
+  it("多个游戏 ID 一次按原顺序全部搜出，名称搜索仍按包含匹配", () => {
+    const parsed = parseDiscoveryCommand({ section: "games", page: 2, pageSize: 10, q: "2347369, 2347518\n2349381，2347369" });
+    if ("error" in parsed) throw new Error(parsed.error);
+    const view = presentDiscovery({
+      games: [
+        { name: "丙", gameKey: "2349381", vendor: "SG", catalogStatus: "OPEN", statusText: "已开启", foundVia: "页面卡片", discoveredAt: "2026-11-15T00:00:00.000Z" },
+        { name: "甲", gameKey: "2347369", vendor: "SG", catalogStatus: "OPEN", statusText: "已开启", foundVia: "页面卡片", discoveredAt: "2026-11-15T00:00:00.000Z" },
+        { name: "其他", gameKey: "999", vendor: "PP", catalogStatus: "OPEN", statusText: "已开启", foundVia: "页面卡片", discoveredAt: "2026-11-15T00:00:00.000Z" },
+        { name: "乙", gameKey: "2347518", vendor: "PP", catalogStatus: "OPEN", statusText: "已开启", foundVia: "页面卡片", discoveredAt: "2026-11-15T00:00:00.000Z" },
+      ],
+      requests: [],
+      confirmedKeys: [],
+      command: parsed.command,
+    });
+    expect(gameIdList(parsed.command.q)).toEqual(["2347369", "2347518", "2349381"]);
+    expect(view.items.map((item) => ("gameKey" in item ? item.gameKey : ""))).toEqual(["2347369", "2347518", "2349381"]);
+    expect(view.total).toBe(3);
+    const named = parseDiscoveryCommand({ section: "games", page: 1, pageSize: 10, q: "1 Reel" });
+    if ("error" in named) throw new Error(named.error);
+    expect(gameIdList(named.command.q)).toBeNull();
+    const tooMany = Array.from({ length: 101 }, (_, index) => String(100000 + index)).join(" ");
+    const rejected = parseDiscoveryCommand({ section: "games", page: 1, pageSize: 20, q: tooMany });
+    expect("error" in rejected ? rejected.error : "").toMatch(/100/);
+  });
+
+  it("未成功进入的筛选给出全部游戏 ID，不只当前页", () => {
+    const parsed = parseDiscoveryCommand({ section: "results", page: 1, pageSize: 10, result: "NOT_PASSED" });
+    if ("error" in parsed) throw new Error(parsed.error);
+    const rows = [
+      { name: "成功", gameKey: "100", vendor: "SG", catalogStatus: "OPEN", checkStatus: "PASSED", summary: "进入成功，未执行投注", durationMs: 1000 },
+      ...Array.from({ length: 12 }, (_, index) => ({ name: `失败${index}`, gameKey: String(200 + index), vendor: "SG", catalogStatus: "OPEN", checkStatus: "FAILED", summary: "进入失败", durationMs: 1000 })),
+    ];
+    const view = presentCheckResults(rows, parsed.command);
+    expect(view.total).toBe(12);
+    expect(view.items).toHaveLength(10);
+    expect(view.gameKeys).toEqual(Array.from({ length: 12 }, (_, index) => String(200 + index)));
+    expect(view.items.some((item) => item.resultLabel === "进入成功")).toBe(false);
+  });
+
+  it("游戏入口已打开算进入成功，不进待确认", () => {
+    const opened = classifyDisplayedResult({ checkStatus: "NEEDS_HUMAN", summary: "游戏入口已打开，未能确认游戏主体", durationMs: 1000, evidence: "游戏入口已打开" });
+    expect(opened).toMatchObject({ result: "PASSED", resultLabel: "进入成功" });
+    const ready = classifyDisplayedResult({ checkStatus: "PASSED", summary: "游戏入口已打开", durationMs: 1000, evidence: "入口已打开" });
+    expect(ready).toMatchObject({ result: "PASSED", resultLabel: "进入成功" });
+    const parsed = parseDiscoveryCommand({ section: "results", page: 1, pageSize: 10, result: "NOT_PASSED" });
+    if ("error" in parsed) throw new Error(parsed.error);
+    const view = presentCheckResults([
+      { name: "已开入口", gameKey: "301", vendor: "SG", catalogStatus: "OPEN", checkStatus: "NEEDS_HUMAN", summary: "游戏入口已打开，未能确认游戏主体", durationMs: 1000 },
+      { name: "失败", gameKey: "302", vendor: "SG", catalogStatus: "OPEN", checkStatus: "FAILED", summary: "进入失败", durationMs: 1000 },
+    ], parsed.command);
+    expect(view.tally.passed).toBe(1);
+    expect(view.tally.opened).toBe(0);
+    expect(view.gameKeys).toEqual(["302"]);
+  });
+
+  it("厂商下拉按厂商筛选，名称和 ID 不再匹配厂商", () => {
+    const rows = [
+      { name: "糖果", gameKey: "2347369", vendor: "SG", catalogStatus: "OPEN", checkStatus: "FAILED", summary: "进入失败", durationMs: 1000 },
+      { name: "宝藏", gameKey: "9", vendor: "TADA", catalogStatus: "OPEN", checkStatus: "FAILED", summary: "进入失败", durationMs: 1000 },
+    ];
+    const byVendor = parseDiscoveryCommand({ section: "results", page: 1, pageSize: 10, vendor: "SG" });
+    if ("error" in byVendor) throw new Error(byVendor.error);
+    const vendorView = presentCheckResults(rows, byVendor.command);
+    expect(vendorView.vendors).toEqual(["SG", "TADA"]);
+    expect(vendorView.items.map((item) => item.gameKey)).toEqual(["2347369"]);
+    const byName = parseDiscoveryCommand({ section: "results", page: 1, pageSize: 10, q: "SG" });
+    if ("error" in byName) throw new Error(byName.error);
+    const nameView = presentCheckResults(rows, byName.command);
+    expect(nameView.items).toEqual([]);
+  });
+
+  it("授权浏览器已经连上时，报告不再要求重新授权", () => {
+    const stale = reportNextAction({ check: "未开始", catalog: "已完成", errorMessage: "登录授权已失效，请重新授权。不会另开浏览器。" });
+    expect(stale).toMatchObject({ label: "重新授权", href: "/automation/browser" });
+    const live = reportNextAction({ check: "未开始", catalog: "已完成", errorMessage: "登录授权已失效，请重新授权。不会另开浏览器。", grant: "AUTHORIZED", connection: "owned" });
+    expect(live).toMatchObject({ label: "去开始检查", href: "/automation/games?tab=check" });
+    expect(live?.text).toContain("已连上");
+    const paused = reportNextAction({ check: "等待人工处理", catalog: "已完成", errorMessage: "登录授权已失效，请重新授权。不会另开浏览器。", grant: "AUTHORIZED", connection: "owned", unchecked: 8 });
+    expect(paused).toMatchObject({ label: "继续检查", action: "resume" });
+    expect(paused?.text).toContain("已连上");
+    expect(paused?.text).toContain("8");
+  });
+
+  it("浏览器没回到目录时，说明换成继续抽查", () => {
+    const message = "页面没有在期限内回到目录，已停止继续点击。目录页没有打开";
+    const ready = reportNextAction({ check: "已停止", catalog: "已完成", errorMessage: message, grant: "AUTHORIZED", connection: "owned", unchecked: 25 });
+    expect(ready).toMatchObject({ label: "继续抽查", action: "resume" });
+    expect(ready?.text).toContain("没有回到游戏目录");
+    expect(ready?.text).toContain("25");
+    expect(ready?.text).not.toContain("期限内");
+    const offline = reportNextAction({ check: "已停止", catalog: "已完成", errorMessage: message, unchecked: 25 });
+    expect(offline).toMatchObject({ label: "去授权浏览器", href: "/automation/browser" });
   });
 });

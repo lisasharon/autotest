@@ -302,6 +302,7 @@ export function Badge({ value, children }: { value: string; children: React.Reac
       CANCELLED: "bg-stone-200 text-stone-500",
       TIMEOUT: "bg-amber-100 text-amber-900",
       AUTHORIZED: "bg-emerald-100 text-emerald-900",
+      CONNECTED: "bg-emerald-100 text-emerald-900",
       PENDING: "bg-amber-100 text-amber-900",
       EXPIRED: "bg-amber-100 text-amber-900",
       REVOKED: "bg-red-100 text-red-800",

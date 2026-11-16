@@ -377,8 +377,7 @@ export function GameDiscoveryPanel({
 }
 
 function checkBadge(label?: string) {
-  if (label === "画面已就绪" || label === "进入成功" || label === "启动成功") return "PASSED";
-  if (label === "入口已打开") return "AUTHORIZED";
+  if (label === "画面已就绪" || label === "进入成功" || label === "启动成功" || label === "入口已打开" || label === "游戏入口已打开") return "PASSED";
   if (label === "进入失败" || label === "定位失败" || label === "没找到卡片" || label === "启动失败") return "FAILED";
   if (label === "加载超时" || label === "超时" || label === "启动超时") return "TIMEOUT";
   if (label === "待确认" || label === "待人工确认" || label === "未确认") return "NEEDS_HUMAN";

@@ -12,11 +12,30 @@ import { describePreviewView } from "@/lib/catalog-snapshot-view";
 import { SHELF_SCAN_EXPLANATION, shelfScanLabel } from "@/lib/shelf-scan-view";
 import { collectStartBlockers, teachingUiPhase, type TeachingPhase, type TeachingRecordView } from "@/lib/game-rule-state";
 import { readGamePageState, writeGamePageState, type GameListQuery, type GamePageTab, type GameTeachingView, type RequestListQuery } from "@/lib/game-page-state";
+import { gameIdList } from "@/lib/game-discovery-view";
+import { watchBrowserGrant } from "@/components/browser-grant-status";
+import { BROWSER_GRANT_HREF, browserConnectionLabel, browserGrantLabel } from "@/lib/browser-session";
 import { canStartSelectedSpot, clearSpotGames, selectShownGames, spotSelectAllGate, spotSelectionCount, switchSpotMode, toggleSpotGame, type SpotGame, type SpotMode } from "@/lib/spot-check-selection";
 
 type Project = { id: string; name: string; key: string; isSeed: boolean };
 type Environment = { id: string; name: string; host: string; runnable: boolean; reason: string; kind: string; demo: boolean; project: Project };
 type RecentTask = { id: string; status: string; startPath: string; createdAt: string; environment: { name: string } };
+
+function RecentReports({ tasks }: { tasks: RecentTask[] }) {
+  if (tasks.length === 0) return <p className="mt-2 text-sm text-slate-500">还没有检查报告。</p>;
+  return (
+    <ul className="mt-3 space-y-2">
+      {tasks.map((task) => (
+        <li key={task.id} className="flex flex-wrap items-center gap-2">
+          <Link className="text-[#4f46e5]" href={`/automation/games/${task.id}`}>查看报告</Link>
+          <span className="text-slate-700">{task.environment.name} · {task.startPath}</span>
+          <Badge value={task.status}>{gameTaskStatusLabel[task.status as keyof typeof gameTaskStatusLabel] || task.status}</Badge>
+          <span className="text-xs text-slate-500">{new Date(task.createdAt).toLocaleString()}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
 type Catalog = { projects: Project[]; environments: Environment[]; limits: { defaultGames: number; maxGames: number }; recent?: RecentTask[] };
 type Grant = { id: string; status: string; host: string; expiresAt: string | null };
 type BrowserSession = {
@@ -153,10 +172,10 @@ export default function GameChecksPage() {
       }
     }
     void load();
-    const timer = window.setInterval(() => void load(), 8000);
+    const stop = watchBrowserGrant(() => void load());
     return () => {
       ignore = true;
-      window.clearInterval(timer);
+      stop();
     };
   }, [projectId, environmentId]);
 
@@ -193,98 +212,6 @@ export default function GameChecksPage() {
   useEffect(() => {
     writeGamePageState({ projectId, environmentId, startPath, tab, perVendor, launchTimeoutSec, recheckFailed, skipPassed, startedId, selectedRecordId, compareRecordId, teaching, gameQuery, requestQuery });
   }, [projectId, environmentId, startPath, tab, perVendor, launchTimeoutSec, recheckFailed, skipPassed, startedId, selectedRecordId, compareRecordId, teaching, gameQuery, requestQuery]);
-
-  async function openLogin() {
-    if (!environment?.runnable || pending) return;
-    holdAuthRef.current = false;
-    setPending("login");
-    setError("");
-    setPreview(null);
-    setPollFailed(false);
-    try {
-      const data = await api<{ item: Grant; message: string }>("/api/automation/games/login", {
-        method: "POST",
-        body: JSON.stringify({ projectId, environmentId }),
-      });
-      setGrant(data.item);
-      setLoginMessage(data.message);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "无法打开登录浏览器");
-    } finally {
-      setPending("");
-    }
-  }
-
-  async function authorize() {
-    if (pending) return;
-    if (!grant || grant.status !== "PENDING") {
-      setError("请先点「登录并授权」打开浏览器。登录完成后，再点这里确认。");
-      return;
-    }
-    setPending("authorize");
-    setError("");
-    try {
-      const data = await api<{ item: Grant; warning: string }>(`/api/automation/games/login/${grant.id}`, {
-        method: "POST",
-        body: JSON.stringify({ action: "authorize" }),
-      });
-      setGrant(data.item);
-      setLoginMessage(data.warning || "已授权。检查、预览或示教进行时会顺延；一轮结束后闲置 20 分钟，再开新任务要点「重新连接」。");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "授权失败");
-    } finally {
-      setPending("");
-    }
-  }
-
-  async function reconnect() {
-    if (!grant || pending) return;
-    setPending("reconnect");
-    setError("");
-    try {
-      const data = await api<{ item: Grant; session: BrowserSession; message: string }>(`/api/automation/games/login/${grant.id}`, {
-        method: "POST",
-        body: JSON.stringify({ action: "reconnect" }),
-      });
-      setGrant(data.item);
-      setSession(data.session);
-      setLoginMessage(data.message);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "没有连上现有窗口");
-    } finally {
-      setPending("");
-    }
-  }
-
-  async function closeBrowser() {
-    if (!grant || pending) return;
-    setPending("close-browser");
-    setError("");
-    try {
-      const data = await api<{ message: string }>(`/api/automation/games/login/${grant.id}`, { method: "POST", body: JSON.stringify({ action: "close-browser" }) });
-      setLoginMessage(data.message || "浏览器已关闭。");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "没有关闭浏览器");
-    } finally {
-      setPending("");
-    }
-  }
-
-  async function revoke() {
-    if (!grant || pending) return;
-    setPending("revoke");
-    setError("");
-    try {
-      await api(`/api/automation/games/login/${grant.id}`, { method: "POST", body: JSON.stringify({ action: "revoke" }) });
-      setGrant(null);
-      setPreview(null);
-      setLoginMessage("已撤销并清除登录态。");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "撤销失败");
-    } finally {
-      setPending("");
-    }
-  }
 
   function forgetScope(holdAuth: boolean) {
     holdAuthRef.current = holdAuth;
@@ -324,7 +251,7 @@ export default function GameChecksPage() {
 
   async function startTeaching() {
     if (!grant) {
-      setError("请先人工登录并授权，再开始示教。");
+      setError("请先到「授权浏览器」登录并授权，再开始示教。");
       return;
     }
     if (pending) return;
@@ -593,24 +520,16 @@ export default function GameChecksPage() {
     }
   }
 
-  const authCode = session?.grant === "EXPIRED" || session?.grant === "REVOKED" ? session.grant : grant?.status || (session && session.grant !== "NONE" ? session.grant : "");
-  const authText = session?.loginWaitTimedOut ? "登录等待超时" : authCode === "AUTHORIZED" ? "已授权" : authCode === "PENDING" ? "待确认" : authCode === "EXPIRED" ? "授权时间已到" : authCode === "REVOKED" ? "已撤销" : "未授权";
-  const catalogStale = !pollFailed && grant?.status === "AUTHORIZED" && (!preview || preview.integrity?.complete === false);
-  const primary = !environment?.runnable ? null
-    : !grant || authCode === "" ? { label: pending === "login" ? "正在打开…" : "登录并授权", run: () => void openLogin() }
-    : grant.status === "PENDING" ? { label: pending === "authorize" ? "正在保存…" : "登录完成，授权本次检查", run: () => void authorize() }
-    : authCode === "EXPIRED" && session?.process === "open" ? { label: pending === "reconnect" ? "正在确认…" : "重新连接", run: () => void reconnect() }
-    : authCode === "EXPIRED" || authCode === "REVOKED" ? { label: pending === "login" ? "正在打开…" : "重新授权", run: () => void openLogin() }
+  const auth = browserGrantLabel({ pollFailed, grantStatus: grant?.status, sessionGrant: session?.grant, loginWaitTimedOut: session?.loginWaitTimedOut });
+  const connection = browserConnectionLabel({ pollFailed, connection: session?.connection });
+  const catalogStale = !pollFailed && auth.code === "AUTHORIZED" && (!preview || preview.integrity?.complete === false);
+  const primary = !environment?.runnable || pollFailed || auth.code !== "AUTHORIZED" ? null
     : catalogStale ? { label: pending === "preview" ? "正在读取…" : "刷新目录", run: () => void loadPreview() }
     : blockers.length === 0 ? { label: "开始抽查进入", run: () => setConfirming(true) }
     : null;
-  const reconnectIsPrimary = authCode === "EXPIRED" && session?.process === "open";
   const moreItems = [
-    ...(grant && !reconnectIsPrimary ? [{ id: "reconnect", label: pending === "reconnect" ? "正在确认…" : "重新连接", onClick: () => void reconnect() }] : []),
-    ...(grant ? [{ id: "revoke", label: "撤销授权", onClick: () => void revoke(), tone: "danger" as const }] : []),
     ...(grant?.status === "AUTHORIZED" ? [{ id: "preview", label: pending === "preview" ? "正在读取…" : "预览目录", onClick: () => void loadPreview() }] : []),
     ...(environment ? [{ id: "spot-check", label: "开始抽查进入", onClick: requestSpotCheck }] : []),
-    ...(session?.process === "open" || session?.connection === "owned" ? [{ id: "close-browser", label: pending === "close-browser" ? "正在关闭…" : "关闭浏览器", onClick: () => void closeBrowser() }] : []),
   ];
   const teachingRecord = ruleState.records.find((item) => item.id === selectedRecordId) || ruleState.records[0] || null;
   const observed = (preview?.observations || []).filter((item) => !isStaticAsset(item.path, item.contentType));
@@ -656,23 +575,26 @@ export default function GameChecksPage() {
         <div className="space-y-4">
           <section className="rounded-xl border border-[#e6e9f2] bg-white p-4">
             <div className="flex flex-wrap items-start justify-between gap-3">
-              <dl className="grid flex-1 gap-3 text-sm sm:grid-cols-2 lg:grid-cols-4">
+              <dl className="grid flex-1 gap-3 text-sm sm:grid-cols-2 xl:grid-cols-5">
                 <div><dt className="text-xs text-slate-500">环境</dt><dd>{environment ? environment.name : "未选择"}</dd></div>
                 <div>
                   <dt className="text-xs text-slate-500">授权状态</dt>
                   <dd className="mt-1 flex flex-wrap items-center gap-2">
-                    <Badge value={pollFailed ? "UNKNOWN" : authCode || "UNKNOWN"}>{pollFailed ? "状态未知/正在重连" : authText}</Badge>
+                    <Badge value={auth.code}>{auth.text}</Badge>
                     {pollFailed ? null : session?.boundTaskId ? <span className="text-xs text-slate-500">检查进行中，授权会顺延</span> : session?.remainingMs != null ? <span className="text-xs text-slate-500">未操作剩余 {Math.ceil(session.remainingMs / 60000)} 分钟</span> : null}
+                    <Link href={BROWSER_GRANT_HREF} className="text-xs text-[#4f46e5]">{auth.code === "AUTHORIZED" && session?.connection === "owned" ? "授权浏览器" : "去授权浏览器"}</Link>
                   </dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-slate-500">连接状态</dt>
+                  <dd className="mt-1"><Badge value={connection.code}>{connection.text}</Badge></dd>
                 </div>
                 <div><dt className="text-xs text-slate-500">目录</dt><dd>{pollFailed ? "状态未知/正在重连" : previewView.label || (preview ? `${preview.discovered} 个` : "尚未扫描")}</dd></div>
                 <div><dt className="text-xs text-slate-500">规则版本</dt><dd>{ruleState.rule ? `v${ruleState.rule.version}` : "未确认"}</dd></div>
               </dl>
               <div className="flex flex-wrap items-center justify-end gap-2">
-                {environment ? <Button type="button" variant={grant?.status === "PENDING" || grant?.status === "AUTHORIZED" ? "secondary" : "primary"} disabled={pending === "authorize"} onClick={() => void openLogin()}>{pending === "login" ? "正在打开…" : grant?.status === "PENDING" || grant?.status === "AUTHORIZED" ? "重新打开登录" : "登录并授权"}</Button> : null}
-                {environment ? <Button type="button" variant={grant?.status === "PENDING" ? "primary" : "secondary"} disabled={grant?.status !== "PENDING" || pending === "login"} className={grant?.status === "AUTHORIZED" ? "border-emerald-300 bg-emerald-50 text-emerald-800 disabled:opacity-100" : ""} onClick={() => void authorize()}>{pending === "authorize" ? "正在保存…" : grant?.status === "AUTHORIZED" ? "已授权本次检查" : "登录完成，授权本次检查"}</Button> : null}
-                {primary && primary.label !== "开始抽查进入" && primary.label !== "登录并授权" && primary.label !== "登录完成，授权本次检查" && primary.label !== "正在打开…" && primary.label !== "正在保存…" ? <Button type="button" onClick={primary.run}>{primary.label}</Button> : null}
-                <Menu label="更多" items={moreItems} />
+                {primary ? <Button type="button" onClick={primary.run}>{primary.label}</Button> : null}
+                {moreItems.length ? <Menu label="更多" items={moreItems} /> : null}
               </div>
             </div>
             {startedId && !pollFailed ? <p className="mt-3 text-sm text-slate-700">授权浏览器正在按厂商点击游戏卡片。进度和结果在 <Link href={`/automation/games/${startedId}`} className="text-[#4f46e5] underline">抽查报告</Link>。</p> : null}
@@ -698,21 +620,25 @@ export default function GameChecksPage() {
             <Field label="目录页面">
               <TextInput value={startPath} placeholder="/casino" onChange={(event) => { setStartPath(event.target.value); forgetScope(true); }} />
             </Field>
-            {environment ? <p className={`md:col-span-3 text-sm ${environment.runnable ? "text-emerald-700" : "text-amber-700"}`}>{environment.runnable ? (environment.demo ? "本地 Mock，可以验证流程。" : "沙箱环境已启用。点击登录后才会打开浏览器。") : environment.reason}</p> : null}
+            {environment ? <p className={`md:col-span-3 text-sm ${environment.runnable ? "text-emerald-700" : "text-amber-700"}`}>{environment.runnable ? (environment.demo ? "本地 Mock，可以验证流程。" : "沙箱环境已启用。打开浏览器和登录在「授权浏览器」。") : environment.reason}</p> : null}
           </section>
           <div className="flex flex-wrap gap-2 border-b border-[#e6e9f2]">
             {(["check", "catalog", "rules", "history"] as const).map((item) => (
               <button key={item} type="button" className={`border-b-2 px-3 py-2 text-sm ${tab === item ? "border-[#0e6b4f] font-medium text-slate-900" : "border-transparent text-slate-500"}`} onClick={() => setTab(item)}>
-                {item === "check" ? "检查" : item === "catalog" ? "游戏目录" : item === "rules" ? "示教与规则" : "历史任务"}
+                {item === "check" ? "检查" : item === "catalog" ? "游戏目录" : item === "rules" ? "示教与规则" : "历史报告"}
               </button>
             ))}
           </div>
           {tab === "check" ? (
             <section className="space-y-3 rounded-xl border border-[#e6e9f2] bg-white p-4 text-sm">
+              <div>
+                <h2 className="font-medium text-slate-900">历史报告</h2>
+                <RecentReports tasks={catalog.recent || []} />
+              </div>
               <details>
                 <summary className="cursor-pointer text-sm font-medium text-slate-900">使用说明</summary>
                 <div className="mt-2 space-y-1 text-sm text-slate-600">
-                  <p>开始示教后，同一个授权浏览器只观察你的手动浏览。示教中可以选择阶段备注并记录当前状态，只读取页面，不会点击游戏内控件。学习是保存这次会话的页面、导航和交互证据，并生成可审阅草稿；确认后才启用。</p>
+                  <p>登录、重新连接、撤销授权和关闭浏览器在侧边的「授权浏览器」。开始示教后，同一个授权浏览器只观察你的手动浏览。示教中可以选择阶段备注并记录当前状态，只读取页面，不会点击游戏内控件。学习是保存这次会话的页面、导航和交互证据，并生成可审阅草稿；确认后才启用。</p>
                   <p>进入游戏必须看到详情页和游戏主体。页面出现「游戏打开失败，请重试」记为失败。只看到厂商加载图、还没有游戏画面时记为仍在加载。</p>
                   <p>预览目录只读取清单和数量，不会进入游戏。厂商以大厅里「查看全部」打开的全部厂商列表为准，不以大厅上直接露出的部分厂商为准。开始抽查进入之后，授权浏览器会先回到娱乐场大厅，进入该厂商列表后再随机点击游戏卡片。数量可以改，默认每个厂商 10 款；不够 10 款就全部点击。不会点击重试、下注、存款、提款或领取。</p>
                 </div>
@@ -774,18 +700,8 @@ export default function GameChecksPage() {
           ) : null}
           {tab === "history" ? (
             <section className="rounded-xl border border-[#e6e9f2] bg-white p-4 text-sm">
-              <h2 className="font-medium text-slate-900">历史任务</h2>
-              {catalog.recent?.length ? (
-                <ul className="mt-3 space-y-2">
-                  {catalog.recent.map((task) => (
-                    <li key={task.id} className="flex flex-wrap items-center gap-2">
-                      <Link className="text-[#4f46e5]" href={`/automation/games/${task.id}`}>{task.environment.name} · {task.startPath}</Link>
-                      <Badge value={task.status}>{gameTaskStatusLabel[task.status as keyof typeof gameTaskStatusLabel] || task.status}</Badge>
-                      <span className="text-xs text-slate-500">{new Date(task.createdAt).toLocaleString()}</span>
-                    </li>
-                  ))}
-                </ul>
-              ) : <p className="mt-2 text-sm text-slate-500">还没有检查任务。</p>}
+              <h2 className="font-medium text-slate-900">历史报告</h2>
+              <RecentReports tasks={catalog.recent || []} />
             </section>
           ) : null}
           {tab === "catalog" ? (
@@ -865,6 +781,7 @@ export default function GameChecksPage() {
           onRecheck={setRecheckFailed}
           onSkip={setSkipPassed}
           onQuery={setSpotQuery}
+          submittedQuery={spotSubmittedQuery}
           selectAll={spotSelectAllGate({ draftQuery: spotQuery, submittedQuery: spotSubmittedQuery, resultQuery: spotResultQuery, total: spotTotal, busy: spotBusy, rowCount: spotRows.length })}
           onSearch={() => {
             if (!grant) return;
@@ -939,6 +856,7 @@ function SpotCheckDialog(props: {
   onRecheck: (value: boolean) => void;
   onSkip: (value: boolean) => void;
   onQuery: (value: string) => void;
+  submittedQuery: string;
   selectAll: { enabled: boolean; tooMany: boolean; stale: boolean; label: string; query: string | null };
   onSearch: () => void;
   onPage: (page: number) => void;
@@ -948,6 +866,8 @@ function SpotCheckDialog(props: {
   onStart: () => void;
 }) {
   const selectedCount = spotSelectionCount(props.selectedIds);
+  const listedIds = gameIdList(props.submittedQuery);
+  const missingIds = listedIds ? listedIds.filter((id) => !props.rows.some((game) => game.gameKey === id)) : [];
   async function selectCurrent() {
     const query = props.selectAll.query;
     if (!props.selectAll.enabled || query === null) return;
@@ -969,7 +889,7 @@ function SpotCheckDialog(props: {
   }
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-4" onMouseDown={(event) => { if (event.target === event.currentTarget) props.onClose(); }}>
-      <section role="dialog" aria-modal="true" aria-labelledby="start-game-check" className="flex h-[min(40rem,90vh)] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-[#e6e9f2] bg-white p-5 shadow-xl">
+      <section role="dialog" aria-modal="true" aria-labelledby="start-game-check" className="flex h-[min(40rem,90vh)] w-[80%] flex-col overflow-hidden rounded-xl border border-[#e6e9f2] bg-white p-5 shadow-xl">
         <div className="shrink-0">
           <h2 id="start-game-check" className="text-lg font-semibold text-slate-900">开始抽查</h2>
           <p className="mt-2 text-sm text-slate-600">使用刚才授权的同一个浏览器。点击页面上的游戏卡片进入游戏。这一步不是预览目录。不会用地址跳进游戏，也不会下注、旋转、购买、存款、提款或领取。</p>
@@ -989,7 +909,7 @@ function SpotCheckDialog(props: {
           ) : (
             <div className="grid gap-2">
               <Field label="搜索游戏名称、游戏 ID 或厂商">
-                <TextInput value={props.query} placeholder="例如游戏名、2347369 或厂商" onChange={(event) => props.onQuery(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") props.onSearch(); }} />
+                <TextInput value={props.query} placeholder="多个游戏 ID 用空格、逗号或换行分开，例如 2347369,2347518" onChange={(event) => props.onQuery(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") props.onSearch(); }} />
               </Field>
               <div className="flex flex-wrap items-center gap-2">
                 <Button type="button" variant="secondary" disabled={props.busy} onClick={props.onSearch}>{props.busy ? "正在搜索…" : "搜索"}</Button>
@@ -1025,7 +945,7 @@ function SpotCheckDialog(props: {
                   </tbody>
                 </table>
               </div>
-              <Pagination page={props.page} pageSize={20} total={props.total} onPage={props.onPage} />
+              {listedIds ? <p className="text-sm text-slate-600">按 {listedIds.length} 个游戏 ID 搜索，找到 {props.rows.length} 款。{missingIds.length > 0 ? `没有找到：${missingIds.join("、")}` : ""}</p> : <Pagination page={props.page} pageSize={20} total={props.total} onPage={props.onPage} />}
               {selectedCount > 0 ? (
                 <div className="flex flex-wrap gap-2">
                   {props.selectedIds.map((id) => {

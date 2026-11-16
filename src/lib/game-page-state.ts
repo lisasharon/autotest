@@ -125,6 +125,12 @@ export function readGamePageState() {
   }
 }
 
+export function rememberBrowserScope(projectId: string, environmentId: string) {
+  const current = readGamePageState() || emptyGamePageState();
+  if (current.projectId === projectId && current.environmentId === environmentId) return;
+  writeGamePageState({ ...current, projectId, environmentId });
+}
+
 export function writeGamePageState(state: GamePageState) {
   try {
     sessionStorage.setItem(GAME_PAGE_STATE_KEY, JSON.stringify(state));

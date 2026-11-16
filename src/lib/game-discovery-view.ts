@@ -25,10 +25,11 @@ export type DiscoveryQuery = {
 
 export type DiscoveryCommand = DiscoveryQuery & {
   section: "games" | "requests" | "results" | "unclassified";
-  result: "" | "PASSED" | "FAILED" | "LEFT" | "TIMEOUT" | "SKIPPED" | "NEEDS_HUMAN" | "UNCHECKED" | "CHECKING";
+  result: "" | "PASSED" | "NOT_PASSED" | "FAILED" | "LEFT" | "TIMEOUT" | "SKIPPED" | "NEEDS_HUMAN" | "UNCHECKED" | "CHECKING";
   format: "" | "tsv" | "json";
   scope: "filtered" | "all" | "selected";
   keys: string[];
+  vendor: string;
 };
 
 export type DiscoveryGameRow = {
@@ -103,8 +104,11 @@ export function parseDiscoveryCommand(input: unknown): { command: DiscoveryComma
   if (body.originClass && !originClass) return { error: "请求来源筛选不合法" };
   const statusCode = String(body.statusCode || "").trim();
   if (statusCode && !/^\d{3}$/.test(statusCode)) return { error: "状态码筛选必须是三位数字" };
-  const result = body.result === "PASSED" || body.result === "FAILED" || body.result === "LEFT" || body.result === "TIMEOUT" || body.result === "SKIPPED" || body.result === "NEEDS_HUMAN" || body.result === "UNCHECKED" || body.result === "CHECKING" ? body.result : "";
+  const result = body.result === "PASSED" || body.result === "NOT_PASSED" || body.result === "FAILED" || body.result === "LEFT" || body.result === "TIMEOUT" || body.result === "SKIPPED" || body.result === "NEEDS_HUMAN" || body.result === "UNCHECKED" || body.result === "CHECKING" ? body.result : "";
   if (body.result && !result) return { error: "进入结果筛选不合法" };
+  const rawQuery = String(body.q || "").trim().slice(0, 4000);
+  const listedIds = gameIdList(rawQuery);
+  if (listedIds && listedIds.length > GAME_ID_SEARCH_LIMIT) return { error: `一次最多搜索 ${GAME_ID_SEARCH_LIMIT} 个游戏 ID` };
   const keys = Array.isArray(body.keys) ? body.keys.map((item) => String(item).slice(0, 120)).filter(Boolean).slice(0, 100) : [];
   if (scope === "selected" && keys.length === 0) return { error: "没有选中的行" };
   return {
@@ -115,7 +119,7 @@ export function parseDiscoveryCommand(input: unknown): { command: DiscoveryComma
       keys,
       page,
       pageSize: pageSize as DiscoveryQuery["pageSize"],
-      q: String(body.q || "").trim().slice(0, 80),
+      q: listedIds ? listedIds.join(" ") : rawQuery.slice(0, 80),
       status,
       purpose,
       includeStatic: body.includeStatic === true || body.includeStatic === "1",
@@ -127,8 +131,17 @@ export function parseDiscoveryCommand(input: unknown): { command: DiscoveryComma
       path: String(body.path || "").trim().slice(0, 120),
       originClass,
       result,
+      vendor: String(body.vendor || "").trim().slice(0, 40),
     },
   };
+}
+
+export const GAME_ID_SEARCH_LIMIT = 100;
+
+export function gameIdList(query: string) {
+  const tokens = query.trim().split(/[\s,，;；、]+/).map((item) => item.trim()).filter(Boolean);
+  if (tokens.length < 2 || !tokens.every((token) => /^\d{3,20}$/.test(token))) return null;
+  return [...new Set(tokens)];
 }
 
 export function gameRowId(game: { gameKey?: string; name?: string }) {
@@ -168,7 +181,9 @@ export function presentDiscovery(input: {
     const filtered = filterGames(games, input.command);
     const chosen = pickScope(games, filtered, input.command);
     const text = input.command.format === "tsv" ? gamesToTsv(chosen) : input.command.format === "json" ? JSON.stringify(chosen) : "";
-    return { summary, total: input.command.format ? chosen.length : filtered.length, items: input.command.format ? chosen : filtered.slice((input.command.page - 1) * input.command.pageSize, input.command.page * input.command.pageSize), text };
+    const idSearch = Boolean(gameIdList(input.command.q));
+    const items = input.command.format ? chosen : idSearch ? filtered : filtered.slice((input.command.page - 1) * input.command.pageSize, input.command.page * input.command.pageSize);
+    return { summary, total: input.command.format ? chosen.length : filtered.length, items, text };
   }
   const filtered = filterRequests(requests, input.command);
   const chosen = pickScope(requests, filtered, input.command);
@@ -191,6 +206,13 @@ export function discoverySummary(games: DiscoveryGameRow[], requests: DiscoveryR
 }
 
 function filterGames(games: DiscoveryGameRow[], query: DiscoveryQuery) {
+  const ids = gameIdList(query.q);
+  if (ids) {
+    const rank = new Map(ids.map((id, index) => [id, index]));
+    return games
+      .filter((game) => (!query.status || game.catalogStatus === query.status) && rank.has(game.gameKey))
+      .sort((left, right) => (rank.get(left.gameKey) ?? 0) - (rank.get(right.gameKey) ?? 0));
+  }
   const keyword = query.q.toLowerCase();
   return games.filter((game) => {
     if (query.status && game.catalogStatus !== query.status) return false;
@@ -263,13 +285,11 @@ export function classifyDisplayedResult(input: { checkStatus?: string; skipReaso
   if (!attempted) return { result: "UNCHECKED" as const, resultLabel: "未检查", executed: false };
   if (status === "CHECKING" || status === "RUNNING") return { result: "CHECKING" as const, resultLabel: "检查中", executed: true };
   if (/等待继续确认|需要人工继续/.test(reason)) return { result: "NEEDS_HUMAN" as const, resultLabel: "需要人工继续", executed: true };
-  const text = `${reason} ${input.evidence || ""}`;
   if (/加载超时/.test(reason)) return { result: "TIMEOUT" as const, resultLabel: "加载超时", executed: true };
   if (/站点已离开游戏路由/.test(reason)) return { result: "LEFT" as const, resultLabel: "站点已离开", executed: true };
-  if (/游戏入口已打开|入口已打开/.test(reason)) return { result: "NEEDS_HUMAN" as const, resultLabel: "游戏入口已打开", executed: true };
+  if (/游戏入口已打开|入口已打开/.test(reason)) return { result: "PASSED" as const, resultLabel: "进入成功", executed: true };
   if (status === "NEEDS_HUMAN") return { result: "NEEDS_HUMAN" as const, resultLabel: "待人工确认", executed: true };
   if (status === "PASSED") {
-    if (/入口已打开/.test(text) && !/进入成功|画面已就绪|界面已渲染|游戏主体已渲染|游戏主体已就绪/.test(text)) return { result: "NEEDS_HUMAN" as const, resultLabel: "游戏入口已打开", executed: true };
     return { result: "PASSED" as const, resultLabel: "进入成功", executed: true };
   }
   return { result: "FAILED" as const, resultLabel: "进入失败", executed: true };
@@ -292,8 +312,7 @@ export type CheckTally = {
 export function tallyCheckResults(rows: Array<{ resultLabel: string }>): CheckTally {
   const tally: CheckTally = { total: rows.length, checked: 0, passed: 0, opened: 0, failed: 0, timeout: 0, skipped: 0, needsHuman: 0, unchecked: 0, checking: 0, left: 0 };
   for (const row of rows) {
-    if (row.resultLabel === "进入成功" || row.resultLabel === "画面已就绪" || row.resultLabel === "启动成功") { tally.passed += 1; tally.checked += 1; }
-    else if (row.resultLabel === "入口已打开" || row.resultLabel === "游戏入口已打开") { tally.opened += 1; tally.checked += 1; }
+    if (row.resultLabel === "进入成功" || row.resultLabel === "画面已就绪" || row.resultLabel === "启动成功" || row.resultLabel === "入口已打开" || row.resultLabel === "游戏入口已打开") { tally.passed += 1; tally.checked += 1; }
     else if (row.resultLabel === "加载超时" || row.resultLabel === "超时" || row.resultLabel === "启动超时") { tally.timeout += 1; tally.checked += 1; }
     else if (row.resultLabel === "站点已离开") { tally.left += 1; tally.checked += 1; }
     else if (row.resultLabel === "进入失败" || row.resultLabel === "定位失败" || row.resultLabel === "没找到卡片" || row.resultLabel === "启动失败") { tally.failed += 1; tally.checked += 1; }
@@ -488,14 +507,30 @@ export function reportHeadings(input: { status: string; discovered: number; atte
   return { catalog, check, showPassed: input.attempted > 0 && input.status === "PASSED" && check === "已完成" };
 }
 
-export function reportNextAction(input: { check: string; catalog: string; errorMessage?: string; missingPages?: number[]; ruleVersion?: number }) {
-  if (/授权|无法连接|连接失效/.test(input.errorMessage || "")) return { text: "授权浏览器已失效：请重新授权", href: "/automation/games?tab=check", label: "重新授权" };
+export function catalogReturnStop(message: string) {
+  return /没有在期限内回到目录|目录页没有打开/.test(message);
+}
+
+export function reportNextAction(input: { check: string; catalog: string; errorMessage?: string; missingPages?: number[]; ruleVersion?: number; grant?: string; connection?: string; unchecked?: number }) {
+  const authReady = input.grant === "AUTHORIZED" && input.connection === "owned";
+  const authStopped = /授权|无法连接|连接失效/.test(input.errorMessage || "");
+  if (authStopped && !authReady) return { text: "授权浏览器已失效：请重新授权", href: "/automation/browser", label: "重新授权" };
+  if (authStopped && authReady && (input.check === "已停止" || input.check === "等待人工处理")) {
+    const left = input.unchecked && input.unchecked > 0 ? `还有 ${input.unchecked} 个游戏没点。` : "还有游戏没点完。";
+    return { text: `授权浏览器已连上。${left}可以继续检查。`, href: "", label: "继续检查", action: "resume" as const };
+  }
+  if ((input.check === "已停止" || input.check === "等待人工处理") && catalogReturnStop(input.errorMessage || "")) {
+    const left = input.unchecked && input.unchecked > 0 ? `还有 ${input.unchecked} 个游戏没点。` : "后面的游戏还没点完。";
+    const text = `抽查停了。浏览器没有回到游戏目录，${left}已经记下的结果还在。`;
+    if (!authReady) return { text, href: "/automation/browser", label: "去授权浏览器" };
+    return { text, href: "", label: "继续抽查", action: "resume" as const };
+  }
   if (input.catalog === "失败") return { text: "目录采集失败：请重新读取目录", href: "/automation/games?tab=catalog", label: "补齐目录" };
   if (input.catalog === "不完整") {
     const pages = input.missingPages?.length ? `还缺第 ${input.missingPages.slice(0, 8).join("、")} 页` : "目录还没扫完";
     return { text: `目录不完整：${pages}，补齐后才能开始`, href: "/automation/games?tab=catalog", label: "补齐目录" };
   }
-  if (input.check === "未开始") return { text: "目录已完成，游戏检查未开始", href: "/automation/games?tab=check", label: "去开始检查" };
+  if (input.check === "未开始") return { text: authReady ? "授权浏览器已连上，游戏检查还没开始" : "目录已完成，游戏检查未开始", href: "/automation/games?tab=check", label: "去开始检查" };
   if (input.check === "等待人工处理" || input.check === "已停止") {
     const specific = (input.errorMessage || "").trim();
     if (input.check === "已停止" && !specific) return null;
@@ -507,6 +542,7 @@ export function reportNextAction(input: { check: string; catalog: string; errorM
 export function publicStopReason(message: string) {
   if (message.includes("登录浏览器已关闭")) return "Worker 无法连接授权浏览器。原记录把连接失败写成了浏览器已关闭；窗口是否仍开着要看当前会话，这条历史结论没有改写。";
   if (message.includes("检查数量超出上限")) return "抽查计划没有跑完。续跑时被检查数量上限拦住，已经进入的游戏仍记在结果里。";
+  if (catalogReturnStop(message)) return "抽查停了。浏览器没有回到游戏目录，后面的游戏还没点完。已经记下的结果还在。";
   return message;
 }
 
@@ -554,17 +590,21 @@ export function presentCheckResults(items: unknown, command: DiscoveryCommand) {
   const rows = normalizeResults(items);
   const filtered = rows.filter((row) => {
     if (command.status && row.catalogStatus !== command.status) return false;
-    if (command.result && row.result !== command.result) return false;
+    if (command.result === "NOT_PASSED" && row.result === "PASSED") return false;
+    if (command.result && command.result !== "NOT_PASSED" && row.result !== command.result) return false;
+    if (command.vendor && row.vendor !== command.vendor) return false;
     if (command.q) {
       const keyword = command.q.toLowerCase();
-      if (![row.name, row.gameKey, row.vendor].some((value) => value.toLowerCase().includes(keyword))) return false;
+      if (![row.name, row.gameKey].some((value) => value.toLowerCase().includes(keyword))) return false;
     }
     return true;
   });
   const chosen = command.scope === "all" ? rows : command.scope === "selected" ? rows.filter((row) => command.keys.includes(row.id)) : filtered;
   const pageItems = command.format ? chosen : chosen.slice((command.page - 1) * command.pageSize, command.page * command.pageSize);
   const text = command.format === "json" ? JSON.stringify(chosen) : command.format === "tsv" ? resultsToTsv(chosen) : "";
-  return { total: command.format ? chosen.length : filtered.length, items: pageItems, text, tally: tallyCheckResults(rows) };
+  const gameKeys = [...new Set(filtered.map((row) => row.gameKey).filter(Boolean))];
+  const vendors = [...new Set(rows.map((row) => row.vendor).filter(Boolean))].sort((left, right) => left.localeCompare(right));
+  return { total: command.format ? chosen.length : filtered.length, items: pageItems, text, gameKeys, vendors, tally: tallyCheckResults(rows) };
 }
 
 function resultsToTsv(rows: CheckResultRow[]) {

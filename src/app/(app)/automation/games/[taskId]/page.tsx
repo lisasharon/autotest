@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 import { GameDiscoveryPanel } from "@/components/game-discovery-panel";
 import { GameResultTable } from "@/components/game-result-table";
@@ -54,7 +54,7 @@ type Task = {
   tallyBasis?: "sample" | "catalog";
   perVendor?: number | null;
   selectionMode?: "vendor" | "selected";
-  nextAction?: { text: string; href: string; label: string } | null;
+  nextAction?: { text: string; href: string; label: string; action?: "resume" } | null;
   catalog: {
     open?: number;
     discovered?: number;
@@ -92,11 +92,6 @@ export default function GameCheckReportPage() {
   const [reportState, setReportState] = useState<"loading" | "ready" | "error">("loading");
   const [error, setError] = useState("");
   const [stopping, setStopping] = useState(false);
-  const statusRef = useRef("");
-
-  useEffect(() => {
-    statusRef.current = task?.status || "";
-  }, [task?.status]);
 
   useEffect(() => {
     let ignore = false;
@@ -116,11 +111,7 @@ export default function GameCheckReportPage() {
       }
     }
     void load();
-    const timer = window.setInterval(() => {
-      const status = statusRef.current;
-      if (status && status !== "QUEUED" && status !== "RUNNING") return;
-      void load();
-    }, 2000);
+    const timer = window.setInterval(() => void load(), 2000);
     return () => {
       ignore = true;
       window.clearInterval(timer);
@@ -195,7 +186,11 @@ export default function GameCheckReportPage() {
             {task.nextAction ? (
               <div className="mt-3 flex flex-wrap items-center gap-3 rounded-md bg-amber-50 px-3 py-2 text-amber-950">
                 <p>{task.nextAction.text}</p>
-                <Link href={task.nextAction.href} className="rounded-md bg-white px-3 py-1 text-sm text-slate-800">{task.nextAction.label}</Link>
+                {task.nextAction.action === "resume" ? (
+                  <button type="button" className="rounded-md bg-white px-3 py-1 text-sm text-slate-800 disabled:opacity-50" disabled={stopping} onClick={() => void resume()}>{stopping ? "正在继续…" : task.nextAction.label}</button>
+                ) : (
+                  <Link href={task.nextAction.href} className="rounded-md bg-white px-3 py-1 text-sm text-slate-800">{task.nextAction.label}</Link>
+                )}
               </div>
             ) : null}
           </section>

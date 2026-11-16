@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { acceptsRemoteBrowserEndpoint, interpretBrowserSession, sessionRecordFromStorage, taskStopForSession } from "@/lib/browser-session";
+import { acceptsRemoteBrowserEndpoint, browserConnectionLabel, browserGrantLabel, interpretBrowserSession, sessionRecordFromStorage, taskStopForSession } from "@/lib/browser-session";
 import { vendorRuleCovers } from "@/lib/game-catalog";
 import { checkCountSummary, formatCheckProgress, mergeCandidateResults, parseDiscoveryCommand, presentCheckResults, publicStopReason } from "@/lib/game-discovery-view";
 import { parseGamePageState } from "@/lib/game-page-state";
@@ -22,6 +22,17 @@ function facts(patch: Partial<Parameters<typeof interpretBrowserSession>[0]> = {
 }
 
 describe("授权浏览器会话", () => {
+  it("把授权状态显示成检查页和投注页共用的文案", () => {
+    expect(browserGrantLabel({ grantStatus: "AUTHORIZED", sessionGrant: "AUTHORIZED" })).toEqual({ code: "AUTHORIZED", text: "已授权" });
+    expect(browserGrantLabel({ grantStatus: "AUTHORIZED", sessionGrant: "EXPIRED" })).toEqual({ code: "EXPIRED", text: "授权时间已到" });
+    expect(browserGrantLabel({ pollFailed: true, grantStatus: "AUTHORIZED" })).toEqual({ code: "UNKNOWN", text: "状态未知/正在重连" });
+    expect(browserGrantLabel({})).toEqual({ code: "UNKNOWN", text: "未授权" });
+    expect(browserConnectionLabel({ connection: "owned" })).toEqual({ code: "CONNECTED", text: "已连接" });
+    expect(browserConnectionLabel({ connection: "not-owner" })).toEqual({ code: "EXPIRED", text: "连不上" });
+    expect(browserConnectionLabel({ pollFailed: true, connection: "owned" })).toEqual({ code: "UNKNOWN", text: "状态未知" });
+    expect(browserConnectionLabel({})).toEqual({ code: "UNKNOWN", text: "未连接" });
+  });
+
   it("不接受任何外部传入的浏览器地址", () => {
     expect(acceptsRemoteBrowserEndpoint("ws://127.0.0.1:9222/devtools")).toBe(false);
     expect(acceptsRemoteBrowserEndpoint("ws://10.0.0.8:9322/secret")).toBe(false);

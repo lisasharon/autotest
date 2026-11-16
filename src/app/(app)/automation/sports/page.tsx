@@ -1,11 +1,12 @@
 "use client";
 
-import Link from "next/link";
 import { useEffect, useState, type ReactNode } from "react";
 import { PageFrame } from "@/components/page-frame";
 import { Alert, Badge, Button, Field, Select } from "@/components/ui";
+import { BrowserGrantStatus } from "@/components/browser-grant-status";
 import { api } from "@/lib/client";
 import { gameTaskStatusLabel } from "@/lib/labels";
+import { readGamePageState, rememberBrowserScope } from "@/lib/game-page-state";
 import { SPORTS_BET_SAMPLE, SPORTS_BET_STEPS } from "@/lib/sports-bet-script";
 
 type Project = { id: string; name: string; key: string; isSeed: boolean };
@@ -42,9 +43,10 @@ type Run = {
 };
 
 export default function SportsBetPage() {
+  const [restored] = useState(() => readGamePageState());
   const [catalog, setCatalog] = useState<Catalog | null>(null);
-  const [projectId, setProjectId] = useState("");
-  const [environmentId, setEnvironmentId] = useState("");
+  const [projectId, setProjectId] = useState(restored?.projectId || "");
+  const [environmentId, setEnvironmentId] = useState(restored?.environmentId || "");
   const [run, setRun] = useState<Run | null>(null);
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
@@ -65,6 +67,10 @@ export default function SportsBetPage() {
 
   const environments = (catalog?.environments || []).filter((item) => item.project.id === projectId);
   const environment = environments.find((item) => item.id === environmentId) || null;
+
+  useEffect(() => {
+    if (projectId) rememberBrowserScope(projectId, environmentId);
+  }, [projectId, environmentId]);
 
   async function start() {
     setError("");
@@ -140,9 +146,8 @@ export default function SportsBetPage() {
               </Select>
             </Field>
           </div>
-          <p className="mt-3 text-sm text-slate-500">
-            使用游戏接入检查里已经打开的授权浏览器。还没有的话，先去 <Link href="/automation/games" className="text-[#4f46e5]">游戏接入检查</Link> 登录。
-          </p>
+          <BrowserGrantStatus className="mt-3" projectId={projectId} environmentId={environmentId} />
+          <p className="mt-2 text-sm text-slate-500">开始后使用上面这个授权浏览器走注单。</p>
           {environment && !environment.runnable ? <p className="mt-2 text-sm text-red-700">{environment.reason}</p> : null}
           <div className="mt-4">
             <Button type="button" disabled={pending || !environment?.runnable} onClick={() => void start()}>

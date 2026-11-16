@@ -34,24 +34,27 @@ const catalogLabel: Record<string, string> = {
 };
 
 function resultTone(label: string) {
-  if (label === "进入成功" || label === "画面已就绪" || label === "启动成功") return "PASSED";
-  if (label === "入口已打开") return "AUTHORIZED";
+  if (label === "进入成功" || label === "画面已就绪" || label === "启动成功" || label === "入口已打开" || label === "游戏入口已打开") return "PASSED";
   if (label === "进入失败" || label === "站点已离开" || label === "定位失败" || label === "没找到卡片" || label === "启动失败") return "FAILED";
   if (label === "加载超时" || label === "超时" || label === "启动超时") return "TIMEOUT";
   if (label === "已跳过") return "SKIPPED";
-  if (label === "待确认" || label === "待人工确认" || label === "需要人工继续" || label === "游戏入口已打开" || label === "未确认") return "NEEDS_HUMAN";
+  if (label === "待确认" || label === "待人工确认" || label === "需要人工继续" || label === "未确认") return "NEEDS_HUMAN";
   if (label === "检查中") return "CHECKING";
   return "UNCHECKED";
 }
 
 export function GameResultTable({ taskId }: { taskId: string }) {
-  const [query, setQuery] = useState({ page: 1, pageSize: 20, q: "", status: "", result: "" });
+  const [query, setQuery] = useState({ page: 1, pageSize: 20, q: "", status: "", result: "", vendor: "" });
   const [rows, setRows] = useState<Row[]>([]);
+  const [gameKeys, setGameKeys] = useState<string[]>([]);
+  const [vendors, setVendors] = useState<string[]>([]);
   const [total, setTotal] = useState(0);
+  const [copied, setCopied] = useState("");
   const [openId, setOpenId] = useState("");
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [queryReady, setQueryReady] = useState(false);
 
   useEffect(() => {
     void load(query);
@@ -60,15 +63,20 @@ export function GameResultTable({ taskId }: { taskId: string }) {
   async function load(next: typeof query) {
     setBusy(true);
     setError("");
+    setCopied("");
     try {
-      const data = await api<{ total: number; items: Row[] }>("/api/automation/games/discovery", {
+      const data = await api<{ total: number; items: Row[]; gameKeys?: string[]; vendors?: string[] }>("/api/automation/games/discovery", {
         method: "POST",
         body: JSON.stringify({ taskId, section: "results", ...next }),
       });
       setRows(data.items);
+      setGameKeys(data.gameKeys || []);
+      setVendors(data.vendors || []);
       setTotal(data.total);
     } catch (err) {
       setRows([]);
+      setGameKeys([]);
+      setVendors([]);
       setTotal(0);
       setError(err instanceof Error ? err.message : "结果没有加载");
     } finally {
@@ -107,20 +115,36 @@ export function GameResultTable({ taskId }: { taskId: string }) {
       <h2 className="text-sm font-medium">游戏结果</h2>
       {error ? <Alert>{error}</Alert> : null}
       {message ? <Alert tone={message.startsWith("已复制") || message.startsWith("已记录") ? "info" : "error"}>{message}</Alert> : null}
-      <div className="mt-3 flex flex-wrap items-end gap-2">
-        <Field label="名称 / ID / 厂商"><TextInput value={query.q} onChange={(event) => setQuery({ ...query, q: event.target.value })} onKeyDown={(event) => { if (event.key === "Enter") void load({ ...query, page: 1 }); }} /></Field>
+      <form className="mt-3 flex flex-wrap items-end gap-2" autoComplete="off" onSubmit={(event) => event.preventDefault()}>
+        <Field label="厂商">
+          <div className="w-36">
+            <Select value={query.vendor} onChange={(event) => { const next = { ...query, vendor: event.target.value, page: 1 }; setQuery(next); void load(next); }}>
+              <option value="">全部</option>
+              {vendors.map((vendor) => <option key={vendor} value={vendor}>{vendor}</option>)}
+            </Select>
+          </div>
+        </Field>
+        <Field label="名称 / ID">
+          <div className="w-52">
+            <TextInput name="game-result-query" inputMode="text" autoComplete="off" autoCorrect="off" spellCheck={false} readOnly={!queryReady} placeholder="游戏名称或 ID" value={query.q} onMouseDown={(event) => { event.currentTarget.readOnly = false; setQueryReady(true); }} onFocus={(event) => { event.currentTarget.readOnly = false; setQueryReady(true); }} onChange={(event) => setQuery({ ...query, q: event.target.value })} onKeyDown={(event) => { if (event.key === "Enter") void load({ ...query, page: 1 }); }} />
+          </div>
+        </Field>
         <Field label="目录状态">
-          <Select value={query.status} onChange={(event) => { const next = { ...query, status: event.target.value, page: 1 }; setQuery(next); void load(next); }}>
-            <option value="">全部</option>
-            <option value="OPEN">已开启</option>
-            <option value="UNKNOWN">页面未标注</option>
-            <option value="MAINTENANCE">维护中</option>
-            <option value="CLOSED">关闭</option>
-          </Select>
+          <div className="w-36">
+            <Select value={query.status} onChange={(event) => { const next = { ...query, status: event.target.value, page: 1 }; setQuery(next); void load(next); }}>
+              <option value="">全部</option>
+              <option value="OPEN">已开启</option>
+              <option value="UNKNOWN">页面未标注</option>
+              <option value="MAINTENANCE">维护中</option>
+              <option value="CLOSED">关闭</option>
+            </Select>
+          </div>
         </Field>
         <Field label="检查结果">
+          <div className="w-36">
           <Select value={query.result} onChange={(event) => { const next = { ...query, result: event.target.value, page: 1 }; setQuery(next); void load(next); }}>
             <option value="">全部</option>
+            <option value="NOT_PASSED">未成功进入</option>
             <option value="PASSED">进入成功</option>
             <option value="FAILED">进入失败</option>
             <option value="LEFT">站点已离开</option>
@@ -130,9 +154,10 @@ export function GameResultTable({ taskId }: { taskId: string }) {
             <option value="UNCHECKED">未检查</option>
             <option value="CHECKING">检查中</option>
           </Select>
+          </div>
         </Field>
         <Button type="button" variant="secondary" disabled={busy} onClick={() => void load({ ...query, page: 1 })}>筛选</Button>
-      </div>
+      </form>
       <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
         <span>{busy ? "正在读取结果" : `当前筛选 ${total} 条，每页 20 条`}</span>
         <span className="flex gap-2">
@@ -188,6 +213,18 @@ export function GameResultTable({ taskId }: { taskId: string }) {
         </table>
       </div>
       <Pagination align="end" page={query.page} pageSize={query.pageSize} total={total} onPage={(page) => { const next = { ...query, page }; setQuery(next); void load(next); }} />
+      {query.result && query.result !== "PASSED" ? (
+        <div className="mt-3 rounded-lg border border-[#e6e9f2] bg-[#f8f9fc] p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-sm font-medium text-slate-700">筛选出的游戏 ID（{gameKeys.length}）</p>
+            <Button type="button" variant="secondary" disabled={gameKeys.length === 0} onClick={() => {
+              void copyText(gameKeys.join(" ")).then(() => setCopied(`已复制 ${gameKeys.length} 个游戏 ID`)).catch((err: Error) => setCopied(err.message || "复制失败"));
+            }}>复制</Button>
+          </div>
+          <p className="mt-2 break-all font-mono text-xs text-slate-600">{gameKeys.length > 0 ? gameKeys.join(" ") : "这个筛选下没有游戏 ID。"}</p>
+          {copied ? <p className="mt-2 text-xs text-slate-500">{copied}</p> : null}
+        </div>
+      ) : null}
     </section>
   );
 }
